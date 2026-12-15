@@ -26,13 +26,9 @@ else
     echo "✅ Qdrant already running"
 fi
 
-# 2. Start FastAPI with uvicorn
-echo "🌐 Starting FastAPI on http://localhost:8000..."
+# 2. Start Starlette API with uvicorn
+echo "🌐 Starting API on http://localhost:8000..."
 cd "$PROJECT_ROOT"
-export DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5432/odoo_agent"
-export QDRANT_URL="http://localhost:6333"
-export VECTOR_BACKEND="qdrant"
-export ENVIRONMENT="local"
 
 # Run with reload for development
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.starlette_app:app --reload --host 0.0.0.0 --port 8000

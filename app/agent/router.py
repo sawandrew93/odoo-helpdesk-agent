@@ -4,6 +4,7 @@ from typing import Optional
 
 from app.config import settings
 from app.kb.models import KBMatch
+from app.odoo_client import OdooClient
 
 
 # Dummy routing rules - REPLACE WITH YOUR ACTUAL MAPPING
@@ -45,14 +46,14 @@ def route_ticket(
     return ROUTING_RULES["default"]
 
 
-async def resolve_assignee_ids(odoo_client, routing: dict) -> tuple[Optional[int], Optional[int]]:
+def resolve_assignee_ids(odoo_client: OdooClient, routing: dict) -> tuple[Optional[int], Optional[int]]:
     """Resolve team/user names to Odoo IDs."""
     team_id = None
     user_id = None
 
     if routing.get("team"):
-        team_id = await odoo_client.get_team_id(routing["team"])
+        team_id = odoo_client.get_team_id(routing["team"])
     if routing.get("user"):
-        user_id = await odoo_client.get_user_id(routing["user"])
+        user_id = odoo_client.get_user_id(routing["user"])
 
     return team_id, user_id

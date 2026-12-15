@@ -1,25 +1,29 @@
 # app/main.py
 # FastAPI application entrypoint
 import logging
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
+from typing import Generator
 
-from fastapi import FastAPI, BackgroundTasks, Request, Depends, HTTPException
+# Must be imported FIRST to patch pydantic before FastAPI loads
+from app.pydantic_patch import *  # noqa: F403,F401
+
+from fastapi import FastAPI, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.database import init_db, close_db, get_session, async_session_maker
+from app.database import init_db, close_db, session_maker
 from app.schemas import (
     HealthResponse,
     ProcessingResultResponse,
-    TicketWebhookPayload,
     KBEntryResponse,
     KBMatchResponse,
     DriftSuggestionResponse,
     SyncResponse,
 )
-from app.agent.handler import handle_webhook, process_ticket
+from app.agent.handler import process_ticket
 from app.agent.drift import run_drift_check
+from app.agent.poller import start_poller, stop_poller, get_poller
 from app.kb.sheets_sync import sync_kb
 from app.kb.search import search_kb, get_vector_client, VectorBackend
 from app.kb.models import KBEntry
@@ -33,17 +37,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+@contextmanager
+def lifespan(app: FastAPI) -> Generator[None, None, None]:
     # Startup
     logger.info("Starting Odoo Helpdesk Agent...")
-    await init_db()
-    
+    init_db()
+
     # Verify connections
     try:
         # Test DB
-        async with async_session_maker() as session:
-            await session.execute("SELECT 1")
+        with session_maker() as session:
+            session.execute("SELECT 1")
         logger.info("Database connection OK")
     except Exception as e:
         logger.error(f"Database connection failed: {e}")
@@ -57,16 +61,24 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Vector DB connection failed: {e}")
 
+    # Start poller if enabled
+    if settings.polling_enabled:
+        start_poller()
+        logger.info("Ticket poller started")
+    else:
+        logger.info("Polling disabled (POLLING_ENABLED=false)")
+
     yield
 
     # Shutdown
     logger.info("Shutting down...")
-    await close_db()
+    stop_poller()
+    close_db()
 
 
 app = FastAPI(
     title="Odoo Helpdesk AI Agent",
-    description="AI-powered helpdesk automation with KB search and drift detection",
+    description="AI-powered helpdesk automation with KB search and drift detection (polling mode)",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -84,12 +96,12 @@ app.add_middleware(
 # ==================== Health & Status ====================
 
 @app.get("/health", response_model=HealthResponse)
-async def health_check():
+def health_check():
     db_ok = False
     vector_ok = False
     try:
-        async with async_session_maker() as session:
-            await session.execute("SELECT 1")
+        with session_maker() as session:
+            session.execute("SELECT 1")
         db_ok = True
     except Exception:
         pass
@@ -102,6 +114,8 @@ async def health_check():
     except Exception:
         pass
 
+    poller_stats = get_poller().get_stats()
+
     return HealthResponse(
         status="healthy" if db_ok and vector_ok else "degraded",
         environment=settings.environment,
@@ -111,22 +125,12 @@ async def health_check():
     )
 
 
-# ==================== Webhook ====================
-
-@app.post("/webhook/ticket")
-async def ticket_webhook(request: Request, background: BackgroundTasks):
-    """Receive Odoo helpdesk.ticket webhook (create/write)."""
-    payload = await request.json()
-    result = await handle_webhook(payload, background)
-    return JSONResponse(content=result)
-
-
 # ==================== Manual Processing (Testing) ====================
 
 @app.post("/tickets/{ticket_id}/process", response_model=ProcessingResultResponse)
-async def process_ticket_manual(ticket_id: int):
+def process_ticket_manual(ticket_id: int):
     """Manually trigger processing for a ticket (testing)."""
-    result = await process_ticket(ticket_id)
+    result = process_ticket(ticket_id)
     return ProcessingResultResponse(
         ticket_id=result.ticket_id,
         success=result.success,
@@ -137,13 +141,29 @@ async def process_ticket_manual(ticket_id: int):
     )
 
 
+@app.post("/tickets/batch-process")
+def batch_process_tickets(ticket_ids: list[int]):
+    """Process multiple tickets at once."""
+    results = []
+    for tid in ticket_ids:
+        result = process_ticket(tid)
+        results.append({
+            "ticket_id": result.ticket_id,
+            "success": result.success,
+            "kb_matches": result.kb_matches,
+            "assigned": result.assigned,
+            "error": result.error,
+        })
+    return {"processed": len(results), "results": results}
+
+
 # ==================== KB Management ====================
 
 @app.post("/kb/sync", response_model=SyncResponse)
-async def sync_kb_endpoint():
+def sync_kb_endpoint():
     """Manually trigger KB sync from Google Sheets."""
     try:
-        count = await sync_kb()
+        count = sync_kb()
         return SyncResponse(success=True, entries_processed=count, message=f"Synced {count} entries")
     except Exception as e:
         logger.exception("KB sync failed")
@@ -151,10 +171,39 @@ async def sync_kb_endpoint():
 
 
 @app.get("/kb/search", response_model=list[KBMatchResponse])
-async def search_kb_endpoint(q: str, top_k: int = 3, threshold: float = 0.75):
+def search_kb_endpoint(q: str, top_k: int = 3, threshold: float = 0.75):
     """Search KB directly (testing)."""
-    matches = await search_kb(q, top_k=top_k, threshold=threshold)
+    matches = search_kb(q, top_k=top_k, threshold=threshold)
     return [KBMatchResponse(entry=KBEntryResponse(**m.entry.to_dict()), score=m.score) for m in matches]
+
+
+# ==================== Poller Control ====================
+
+@app.get("/poller/status")
+def poller_status():
+    """Get poller status and statistics."""
+    return get_poller().get_stats()
+
+
+@app.post("/poller/start")
+def poller_start():
+    """Manually start the poller."""
+    start_poller()
+    return {"status": "started", "stats": get_poller().get_stats()}
+
+
+@app.post("/poller/stop")
+def poller_stop():
+    """Manually stop the poller."""
+    stop_poller()
+    return {"status": "stopped"}
+
+
+@app.post("/poller/trigger")
+def poller_trigger():
+    """Manually trigger a single poll cycle (for testing)."""
+    # This would require exposing the poll_once method
+    return {"status": "triggered", "message": "Use /tickets/batch-process for manual processing"}
 
 
 # ==================== Drift Detection ====================
@@ -167,16 +216,16 @@ async def drift_check_endpoint(background: BackgroundTasks):
 
 
 @app.get("/drift/suggestions", response_model=list[DriftSuggestionResponse])
-async def get_drift_suggestions(status: str = "pending", limit: int = 50):
+def get_drift_suggestions(status: str = "pending", limit: int = 50):
     """Get pending drift suggestions for review."""
     from sqlalchemy import select
     from app.database import KBSuggestion
-    
-    async with async_session_maker() as session:
+
+    with session_maker() as session:
         stmt = select(KBSuggestion).where(KBSuggestion.status == status).limit(limit)
-        result = await session.execute(stmt)
+        result = session.execute(stmt)
         suggestions = result.scalars().all()
-    
+
     return [
         DriftSuggestionResponse(
             id=s.id,
@@ -196,39 +245,52 @@ async def get_drift_suggestions(status: str = "pending", limit: int = 50):
 
 
 @app.post("/drift/suggestions/{suggestion_id}/approve")
-async def approve_suggestion(suggestion_id: int, reviewer: str):
+def approve_suggestion(suggestion_id: int, reviewer: str):
     """Approve a drift suggestion and add to KB (placeholder)."""
     from sqlalchemy import select
     from app.database import KBSuggestion
-    
-    async with async_session_maker() as session:
+
+    with session_maker() as session:
         stmt = select(KBSuggestion).where(KBSuggestion.id == suggestion_id)
-        result = await session.execute(stmt)
+        result = session.execute(stmt)
         suggestion = result.scalar_one_or_none()
-        
+
         if not suggestion:
             raise HTTPException(404, "Suggestion not found")
-        
+
         suggestion.status = "approved"
         suggestion.reviewed_by = reviewer
-        suggestion.reviewed_at = "NOW()"  # Would use func.now() in real impl
-        await session.commit()
-    
-    # TODO: Actually add to Google Sheets / KB
+        suggestion.reviewed_at = "NOW()"
+        session.commit()
+
     return {"status": "approved", "message": "Suggestion approved (KB update not yet implemented)"}
 
 
 # ==================== Odoo Test ====================
 
 @app.get("/odoo/test")
-async def test_odoo_connection():
+def test_odoo_connection():
     """Test Odoo connection and fetch a sample ticket."""
     try:
         odoo = OdooClient.from_env()
-        # Try to find any ticket
-        tickets = await odoo.search_tickets([], limit=1)
-        await odoo.close()
+        tickets = odoo.search_tickets([], limit=1)
+        odoo.close()
         return {"status": "connected", "sample_ticket": tickets[0] if tickets else None}
+    except Exception as e:
+        return {"status": "failed", "error": str(e)}
+
+
+@app.get("/odoo/poll-test")
+def test_poll():
+    """Test polling by fetching recent tickets."""
+    try:
+        odoo = OdooClient.from_env()
+        from datetime import datetime, timedelta
+        since = datetime.utcnow() - timedelta(hours=24)
+        since_str = since.strftime("%Y-%m-%d %H:%M:%S")
+        tickets = odoo.get_new_tickets(since_str, limit=5)
+        odoo.close()
+        return {"status": "ok", "tickets_found": len(tickets), "tickets": tickets}
     except Exception as e:
         return {"status": "failed", "error": str(e)}
 
@@ -236,11 +298,14 @@ async def test_odoo_connection():
 # ==================== Root ====================
 
 @app.get("/")
-async def root():
+def root():
     return {
         "name": "Odoo Helpdesk AI Agent",
         "version": "0.1.0",
+        "mode": "polling" if settings.polling_enabled else "manual",
         "docs": "/docs",
         "health": "/health",
-        "webhook": "POST /webhook/ticket",
+        "poller": "/poller/status",
+        "manual_process": "POST /tickets/{id}/process",
+        "kb_sync": "POST /kb/sync",
     }

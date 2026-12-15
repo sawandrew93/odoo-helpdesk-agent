@@ -1,13 +1,12 @@
 # app/agent/handler.py
 # Main ticket processing handler (webhook + background task)
 import logging
+import threading
 from dataclasses import dataclass
-from typing import Optional
-
-from fastapi import BackgroundTasks
+from typing import Optional, Any
 
 from app.config import settings
-from app.database import ProcessedTicket, async_session_maker
+from app.database import ProcessedTicket, get_session
 from app.kb.models import KBMatch
 from app.kb.search import search_kb
 from app.odoo_client import OdooClient, OdooTicket
@@ -27,7 +26,26 @@ class ProcessingResult:
     error: Optional[str] = None
 
 
-async def process_ticket(ticket_id: int) -> ProcessingResult:
+class BackgroundTasks:
+    """Simple background task replacement for FastAPI's BackgroundTasks."""
+    
+    def __init__(self):
+        self._tasks = []
+    
+    def add_task(self, func: callable, *args: Any, **kwargs: Any) -> None:
+        """Add a task to run in background thread."""
+        def run_task():
+            try:
+                func(*args, **kwargs)
+            except Exception as e:
+                logger.exception(f"Background task failed: {e}")
+        
+        thread = threading.Thread(target=run_task, daemon=True)
+        thread.start()
+        self._tasks.append(thread)
+
+
+def process_ticket(ticket_id: int) -> ProcessingResult:
     """
     Main ticket processing pipeline:
     1. Fetch ticket from Odoo
@@ -39,9 +57,9 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
     odoo = OdooClient.from_env()
     try:
         # Check idempotency
-        async with async_session_maker() as session:
+        with get_session() as session:
             from sqlalchemy import select
-            existing = await session.execute(
+            existing = session.execute(
                 select(ProcessedTicket).where(ProcessedTicket.ticket_id == ticket_id)
             )
             if existing.scalar_one_or_none():
@@ -49,12 +67,12 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
                 return ProcessingResult(ticket_id, True, 0, False, False, "already processed")
 
         # 1. Fetch ticket
-        ticket = await odoo.get_ticket(ticket_id)
+        ticket = odoo.get_ticket(ticket_id)
         logger.info(f"Processing ticket {ticket_id}: {ticket.name}")
 
         # 2. Search KB
         query_text = f"{ticket.name}\n{ticket.description}"
-        matches = await search_kb(query_text)
+        matches = search_kb(query_text)
         logger.info(f"Found {len(matches)} KB matches for ticket {ticket_id}")
 
         # 3. Generate and post log note
@@ -63,7 +81,7 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
         else:
             log_note = generate_draft_note(ticket)
 
-        await odoo.add_log_note(ticket_id, log_note)
+        odoo.add_log_note(ticket_id, log_note)
         log_note_added = True
         logger.info(f"Added log note to ticket {ticket_id}")
 
@@ -72,16 +90,16 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
             {"tag_ids": ticket.tag_ids, "team_id": ticket.team_id, "user_id": ticket.user_id},
             matches,
         )
-        team_id, user_id = await resolve_assignee_ids(odoo, routing)
-        
+        team_id, user_id = resolve_assignee_ids(odoo, routing)
+
         assigned = False
         if team_id or user_id:
-            await odoo.assign_ticket(ticket_id, user_id=user_id, team_id=team_id)
+            odoo.assign_ticket(ticket_id, user_id=user_id, team_id=team_id)
             assigned = True
             logger.info(f"Assigned ticket {ticket_id} to team={team_id}, user={user_id}")
 
         # 5. Track processed ticket
-        async with async_session_maker() as session:
+        with get_session() as session:
             pt = ProcessedTicket(
                 ticket_id=ticket_id,
                 odoo_ticket_key=ticket.name,
@@ -90,7 +108,7 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
                 assigned_to=f"team:{team_id},user:{user_id}" if assigned else None,
             )
             session.add(pt)
-            await session.commit()
+            session.commit()
 
         return ProcessingResult(
             ticket_id=ticket_id,
@@ -105,10 +123,10 @@ async def process_ticket(ticket_id: int) -> ProcessingResult:
         return ProcessingResult(ticket_id, False, 0, False, False, str(e))
 
     finally:
-        await odoo.close()
+        odoo.close()
 
 
-async def handle_webhook(payload: dict, background: BackgroundTasks) -> dict:
+def handle_webhook(payload: dict, background: Optional[BackgroundTasks] = None) -> dict:
     """
     Webhook entry point for Odoo helpdesk.ticket create/write.
     Odoo webhook payload format varies; adapt as needed.
@@ -132,5 +150,7 @@ async def handle_webhook(payload: dict, background: BackgroundTasks) -> dict:
         return {"status": "ignored", "reason": "no ticket_id"}
 
     # Queue background processing
+    if background is None:
+        background = BackgroundTasks()
     background.add_task(process_ticket, ticket_id)
     return {"status": "queued", "ticket_id": ticket_id}

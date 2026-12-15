@@ -1,6 +1,5 @@
 # jobs/drift_check.py
 # CLI entry point for drift check job
-import asyncio
 import logging
 import sys
 
@@ -13,7 +12,7 @@ logging.basicConfig(
 
 if __name__ == "__main__":
     try:
-        asyncio.run(drift_main())
+        drift_main()
     except KeyboardInterrupt:
         sys.exit(0)
     except Exception:

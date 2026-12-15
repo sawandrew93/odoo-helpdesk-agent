@@ -80,7 +80,7 @@ echo "🌐 To start the API server:"
 echo "   cd $PROJECT_ROOT/docker && docker compose up api"
 echo ""
 echo "   Or for local development without Docker (after pip install -r requirements.txt):"
-echo "   cd $PROJECT_ROOT && uvicorn app.main:app --reload --port 8000"
+echo "   cd $PROJECT_ROOT && python run_app.py"
 echo ""
 
 echo "✅ Local setup complete!"

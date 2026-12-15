@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import List, Optional
 
 from app.config import settings
-from app.database import KBSuggestion, ProcessedTicket, async_session_maker
+from app.database import KBSuggestion, ProcessedTicket, get_session
 from app.odoo_client import OdooClient, OdooTicket
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ def extract_human_replies(messages: List[dict], ai_note_date: str = None) -> Lis
         if msg_type in ["notification", "system"]:
             continue
         # Skip if author is the bot user (would need bot user ID)
-        
+
         # If we have AI note date, only take replies after
         if ai_note_date and date_str:
             try:
@@ -66,7 +66,7 @@ def extract_human_replies(messages: List[dict], ai_note_date: str = None) -> Lis
     return replies
 
 
-async def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
+def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
     """
     Compare AI suggestion vs human response using LLM.
     Returns drift detection result.
@@ -82,7 +82,7 @@ async def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
     # Heuristic: check if human reply contains key terms from AI solution
     # In production, replace with actual LLM call (OpenAI/Anthropic/local)
     combined_reply = " ".join(human_replies).lower()
-    
+
     # Simple keyword overlap check
     ai_keywords = set(re.findall(r"\b\w{4,}\b", ai_note.lower()))
     reply_keywords = set(re.findall(r"\b\w{4,}\b", combined_reply))
@@ -109,23 +109,23 @@ async def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
 
 
 # Production LLM version (uncomment and add openai/anthropic to requirements)
-# async def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
-#     from openai import AsyncOpenAI
-#     client = AsyncOpenAI()
-#     
+# def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
+#     from openai import OpenAI
+#     client = OpenAI()
+#
 #     prompt = f"""
 #     Compare the AI agent's suggested solution with the actual human response.
-#     
+#
 #     AI Suggestion:
 #     {ai_note}
-#     
+#
 #     Human Response(s):
 #     {chr(10).join(human_replies)}
-#     
+#
 #     Did the human resolve the ticket differently than the AI suggested?
 #     Return JSON: {{"significant": bool, "summary": str, "suggestion": {{"title", "problem", "solution", "category", "tags"}}}}
 #     """
-#     response = await client.chat.completions.create(
+#     response = client.chat.completions.create(
 #         model="gpt-4o-mini",
 #         messages=[{"role": "user", "content": prompt}],
 #         response_format={"type": "json_object"},
@@ -134,7 +134,7 @@ async def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
 #     return DriftResult(**json.loads(response.choices[0].message.content))
 
 
-async def check_drift_for_ticket(odoo: OdooClient, ticket: OdooTicket) -> Optional[DriftResult]:
+def check_drift_for_ticket(odoo: OdooClient, ticket: OdooTicket) -> Optional[DriftResult]:
     """Check drift for a single closed ticket."""
     ai_note = extract_ai_note(ticket.message_ids)
     if not ai_note:
@@ -148,10 +148,10 @@ async def check_drift_for_ticket(odoo: OdooClient, ticket: OdooTicket) -> Option
             break
 
     human_replies = extract_human_replies(ticket.message_ids, ai_note_date)
-    return await llm_compare(ai_note, human_replies)
+    return llm_compare(ai_note, human_replies)
 
 
-async def run_drift_check() -> int:
+def run_drift_check() -> int:
     """Main drift check job: find recently closed tickets with AI notes."""
     logger.info("Starting drift check...")
 
@@ -165,15 +165,15 @@ async def run_drift_check() -> int:
             ["stage_id.closed", "=", True],
             ["write_date", ">=", since_str],
         ]
-        tickets_data = await odoo.search_tickets(domain, limit=200)
+        tickets_data = odoo.search_tickets(domain, limit=200)
 
         suggestions_created = 0
 
         for t_data in tickets_data:
             # Check if already processed for drift
-            async with async_session_maker() as session:
+            with get_session() as session:
                 from sqlalchemy import select
-                existing = await session.execute(
+                existing = session.execute(
                     select(ProcessedTicket).where(ProcessedTicket.ticket_id == t_data["id"])
                 )
                 pt = existing.scalar_one_or_none()
@@ -181,12 +181,12 @@ async def run_drift_check() -> int:
                     continue
 
             # Fetch full ticket with messages
-            ticket = await odoo.get_ticket(t_data["id"])
-            drift = await check_drift_for_ticket(odoo, ticket)
+            ticket = odoo.get_ticket(t_data["id"])
+            drift = check_drift_for_ticket(odoo, ticket)
 
             if drift and drift.significant:
                 # Save suggestion
-                async with async_session_maker() as session:
+                with get_session() as session:
                     suggestion = KBSuggestion(
                         ticket_id=ticket.id,
                         ticket_title=ticket.name,
@@ -197,15 +197,15 @@ async def run_drift_check() -> int:
                         status="pending",
                     )
                     session.add(suggestion)
-                    
+
                     # Update processed ticket
                     if pt:
                         pt.drift_checked = True
                     else:
                         pt = ProcessedTicket(ticket_id=ticket.id, drift_checked=True)
                         session.add(pt)
-                    await session.commit()
-                    
+                    session.commit()
+
                 suggestions_created += 1
                 logger.info(f"Drift detected for ticket {ticket.id}: {drift.summary}")
 
@@ -213,15 +213,15 @@ async def run_drift_check() -> int:
         return suggestions_created
 
     finally:
-        await odoo.close()
+        odoo.close()
 
 
-async def main():
+def main():
     """CLI entry point."""
     import sys
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        count = await run_drift_check()
+        count = run_drift_check()
         logger.info(f"Drift check completed: {count} suggestions created")
     except Exception as e:
         logger.exception("Drift check failed")
@@ -229,5 +229,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    main()

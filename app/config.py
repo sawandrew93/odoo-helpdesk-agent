@@ -1,67 +1,103 @@
 # app/config.py
-# Configuration management using Pydantic Settings
+# Configuration management - simple class with env loading (no pydantic BaseSettings)
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Optional
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+# Load .env file
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        case_sensitive=False,
-        extra="ignore",
-    )
+def _get_env(key: str, default: str = None) -> str:
+    """Get environment variable with optional default."""
+    value = os.getenv(key)
+    if value is None and default is not None:
+        return default
+    if value is None:
+        raise ValueError(f"Required environment variable {key} not set")
+    return value
 
-    # --- Environment ---
-    environment: str = Field(default="local", alias="ENVIRONMENT")
-    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
-    # --- Odoo ---
-    odoo_url: str = Field(alias="ODOO_URL")
-    odoo_db: str = Field(alias="ODOO_DB")
-    odoo_username: str = Field(alias="ODOO_USERNAME")
-    odoo_api_key: str = Field(alias="ODOO_API_KEY")
+def _get_env_bool(key: str, default: bool = False) -> bool:
+    """Get environment variable as boolean."""
+    value = os.getenv(key)
+    if value is None:
+        return default
+    return value.lower() in ("true", "1", "yes", "on")
 
-    # --- Database ---
-    database_url: str = Field(alias="DATABASE_URL")
 
-    # --- Vector Backend ---
-    vector_backend: str = Field(default="qdrant", alias="VECTOR_BACKEND")  # qdrant, pgvector
-    qdrant_url: str = Field(default="http://localhost:6333", alias="QDRANT_URL")
-    qdrant_api_key: Optional[str] = Field(default=None, alias="QDRANT_API_KEY")
+def _get_env_int(key: str, default: int = 0) -> int:
+    """Get environment variable as integer."""
+    value = os.getenv(key)
+    if value is None:
+        return default
+    return int(value)
 
-    # --- Google Sheets ---
-    google_sheets_url: str = Field(alias="GOOGLE_SHEETS_URL")
-    google_service_account_key_path: Optional[str] = Field(
-        default=None, alias="GOOGLE_SERVICE_ACCOUNT_KEY_PATH"
-    )
-    google_service_account_key_json: Optional[str] = Field(
-        default=None, alias="GOOGLE_SERVICE_ACCOUNT_KEY_JSON"
-    )
 
-    # --- Embeddings ---
-    embedding_model: str = Field(default="all-MiniLM-L6-v2", alias="EMBEDDING_MODEL")
+def _get_env_float(key: str, default: float = 0.0) -> float:
+    """Get environment variable as float."""
+    value = os.getenv(key)
+    if value is None:
+        return default
+    return float(value)
 
-    # --- Agent Behavior ---
-    agent_log_prefix: str = Field(default="[AI Agent] ", alias="AGENT_LOG_PREFIX")
-    default_assignee_team: str = Field(default="Helpdesk", alias="DEFAULT_ASSIGNEE_TEAM")
-    default_assignee_user: str = Field(default="helpdesk@company.com", alias="DEFAULT_ASSIGNEE_USER")
-    drift_check_hours: int = Field(default=24, alias="DRIFT_CHECK_HOURS")
-    top_k_matches: int = Field(default=3, alias="TOP_K_MATCHES")
-    similarity_threshold: float = Field(default=0.75, alias="SIMILARITY_THRESHOLD")
 
-    # --- Huawei Cloud ---
-    huawei_project_id: Optional[str] = Field(default=None, alias="HUAWEI_PROJECT_ID")
-    huawei_region: Optional[str] = Field(default=None, alias="HUAWEI_REGION")
-    functiongraph_app_name: Optional[str] = Field(default=None, alias="FUNCTIONGRAPH_APP_NAME")
+class Settings:
+    """Application settings loaded from environment variables."""
 
-    # --- App ---
-    app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
-    app_port: int = Field(default=8000, alias="APP_PORT")
+    def __init__(self):
+        # --- Environment ---
+        self.environment = _get_env("ENVIRONMENT", "local")
+        self.log_level = _get_env("LOG_LEVEL", "INFO")
+
+        # --- Odoo ---
+        self.odoo_url = _get_env("ODOO_URL")
+        self.odoo_db = _get_env("ODOO_DB")
+        # Username not needed - API key only authentication via /json/2 endpoint
+        self.odoo_api_key = _get_env("ODOO_API_KEY")
+
+        # Polling settings
+        self.polling_enabled = _get_env_bool("POLLING_ENABLED", True)
+        self.polling_interval_seconds = _get_env_int("POLLING_INTERVAL_SECONDS", 60)
+        self.polling_batch_size = _get_env_int("POLLING_BATCH_SIZE", 50)
+
+        # --- Database ---
+        self.database_url = _get_env("DATABASE_URL")
+
+        # --- Vector Backend ---
+        self.vector_backend = _get_env("VECTOR_BACKEND", "qdrant")
+        self.qdrant_url = _get_env("QDRANT_URL", "http://localhost:6333")
+        self.qdrant_api_key = os.getenv("QDRANT_API_KEY")
+
+        # --- Google Sheets ---
+        self.google_sheets_url = _get_env("GOOGLE_SHEETS_URL")
+        self.google_service_account_key_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_PATH")
+        self.google_service_account_key_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
+
+        # --- Embeddings ---
+        self.embedding_model = _get_env("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+
+        # --- Agent Behavior ---
+        self.agent_log_prefix = _get_env("AGENT_LOG_PREFIX", "[AI Agent] ")
+        self.default_assignee_team = _get_env("DEFAULT_ASSIGNEE_TEAM", "Helpdesk")
+        self.default_assignee_user = _get_env("DEFAULT_ASSIGNEE_USER", "helpdesk@company.com")
+        self.drift_check_hours = _get_env_int("DRIFT_CHECK_HOURS", 24)
+        self.top_k_matches = _get_env_int("TOP_K_MATCHES", 3)
+        self.similarity_threshold = _get_env_float("SIMILARITY_THRESHOLD", 0.75)
+
+        # --- Huawei Cloud ---
+        self.huawei_project_id = os.getenv("HUAWEI_PROJECT_ID")
+        self.huawei_region = os.getenv("HUAWEI_REGION")
+        self.functiongraph_app_name = os.getenv("FUNCTIONGRAPH_APP_NAME")
+
+        # --- App ---
+        self.app_host = _get_env("APP_HOST", "0.0.0.0")
+        self.app_port = _get_env_int("APP_PORT", 8000)
 
     @property
     def is_local(self) -> bool:
@@ -73,13 +109,12 @@ class Settings(BaseSettings):
 
     def get_google_credentials(self) -> dict:
         """Get Google credentials from file or JSON env var."""
+        import json
         if self.google_service_account_key_json:
-            import json
             return json.loads(self.google_service_account_key_json)
         if self.google_service_account_key_path:
             path = Path(self.google_service_account_key_path)
             if path.exists():
-                import json
                 return json.loads(path.read_text())
         raise ValueError("Google credentials not found. Set GOOGLE_SERVICE_ACCOUNT_KEY_PATH or GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
 

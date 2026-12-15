@@ -7,7 +7,7 @@ from enum import Enum
 from typing import List, Optional
 
 from app.config import settings
-from app.kb.embeddings import embed_text, cosine_similarity
+from app.kb.embeddings import embed_text
 from app.kb.models import KBEntry, KBMatch
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ class VectorBackend(Enum):
 @dataclass
 class VectorClient:
     backend: VectorBackend
-    client: any = None  # QdrantClient or AsyncSession
+    client: any = None  # QdrantClient or session_maker
     collection_name: str = "kb_entries"
 
 
@@ -56,10 +56,10 @@ def get_vector_client() -> VectorClient:
             logger.info("Created Qdrant collection: kb_entries")
 
     elif backend == VectorBackend.PGVECTOR:
-        from app.database import async_session_maker
+        from app.database import session_maker
         _vector_client = VectorClient(
             backend=backend,
-            client=async_session_maker,
+            client=session_maker,
         )
 
     return _vector_client
@@ -67,11 +67,11 @@ def get_vector_client() -> VectorClient:
 
 class VectorSearch(ABC):
     @abstractmethod
-    async def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
+    def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
         pass
 
     @abstractmethod
-    async def close(self):
+    def close(self):
         pass
 
 
@@ -79,7 +79,7 @@ class QdrantSearch(VectorSearch):
     def __init__(self, client: VectorClient):
         self.client = client.client
 
-    async def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
+    def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
         query_vector = embed_text(query)
         results = self.client.search(
             collection_name="kb_entries",
@@ -105,7 +105,7 @@ class QdrantSearch(VectorSearch):
             matches.append(KBMatch(entry=entry, score=hit.score))
         return matches
 
-    async def close(self):
+    def close(self):
         pass
 
 
@@ -113,8 +113,8 @@ class PgVectorSearch(VectorSearch):
     def __init__(self, session_maker):
         self.session_maker = session_maker
 
-    async def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
-        from sqlalchemy import select, text
+    def search(self, query: str, top_k: int, threshold: float) -> List[KBMatch]:
+        from sqlalchemy import text
         from app.database import KBEntry as DBKBEntry
 
         query_vector = embed_text(query)
@@ -127,8 +127,8 @@ class PgVectorSearch(VectorSearch):
             ORDER BY embedding <=> :query_vector
             LIMIT :top_k
         """)
-        async with self.session_maker() as session:
-            result = await session.execute(sql, {"query_vector": query_vector, "top_k": top_k})
+        with self.session_maker() as session:
+            result = session.execute(sql, {"query_vector": query_vector, "top_k": top_k})
             matches = []
             for row in result:
                 if row.similarity < threshold:
@@ -147,7 +147,7 @@ class PgVectorSearch(VectorSearch):
                 matches.append(KBMatch(entry=entry, score=row.similarity))
             return matches
 
-    async def close(self):
+    def close(self):
         pass
 
 
@@ -160,12 +160,12 @@ def get_searcher() -> VectorSearch:
     raise ValueError(f"Unknown backend: {client.backend}")
 
 
-async def search_kb(query: str, top_k: int = None, threshold: float = None) -> List[KBMatch]:
+def search_kb(query: str, top_k: int = None, threshold: float = None) -> List[KBMatch]:
     """High-level search function."""
     top_k = top_k or settings.top_k_matches
     threshold = threshold or settings.similarity_threshold
     searcher = get_searcher()
     try:
-        return await searcher.search(query, top_k, threshold)
+        return searcher.search(query, top_k, threshold)
     finally:
-        await searcher.close()
+        searcher.close()

@@ -1,5 +1,5 @@
 # app/odoo_client.py
-# Odoo JSON-RPC client (compatible with v19 and v20 SaaS)
+# Odoo JSON-RPC client using /json/2 endpoint with Bearer token auth (no username needed)
 import json
 import logging
 from dataclasses import dataclass
@@ -30,7 +30,10 @@ class OdooTicket:
 
 
 class OdooClient:
-    """JSON-RPC client for Odoo (works with v19 and v20 SaaS)."""
+    """JSON-RPC client for Odoo using /json/2 endpoint with Bearer token auth.
+    
+    Works with Odoo SaaS v20 (and v19). No username needed - just API key.
+    """
 
     def __init__(
         self,
@@ -39,12 +42,15 @@ class OdooClient:
         username: str | None = None,
         api_key: str | None = None,
     ):
-        self.url = (url or settings.odoo_url).rstrip("/")
+        base_url = (url or settings.odoo_url).rstrip("/")
+        # Use /json/2 endpoint for bearer token auth
+        self.api_base = f"{base_url}/json/2"
         self.db = db or settings.odoo_db
-        self.username = username or settings.odoo_username
         self.api_key = api_key or settings.odoo_api_key
-        self._client = httpx.AsyncClient(timeout=30.0)
-        self._uid: int | None = None
+        self._client = httpx.Client(timeout=30.0, headers={
+            "Authorization": f"bearer {self.api_key}",
+            "Content-Type": "application/json",
+        })
 
     @classmethod
     def from_env(cls) -> "OdooClient":
@@ -54,82 +60,46 @@ class OdooClient:
         wait=wait_exponential(multiplier=1, min=1, max=10),
         stop=stop_after_attempt(3),
     )
-    async def _authenticate(self) -> int:
-        """Authenticate and get user ID."""
-        payload = {
-            "jsonrpc": "2.0",
-            "method": "call",
-            "params": {
-                "service": "common",
-                "method": "authenticate",
-                "args": [self.db, self.username, self.api_key, {}],
-            },
-            "id": 1,
-        }
-        resp = await self._client.post(f"{self.url}/web/session/authenticate", json=payload)
+    def _call(self, model: str, method: str, **payload) -> Any:
+        """Call Odoo model method via /json/2 endpoint."""
+        # Remove None values from payload
+        clean_payload = {k: v for k, v in payload.items() if v is not None}
+        
+        resp = self._client.post(
+            f"{self.api_base}/{model}/{method}",
+            json=clean_payload,
+        )
         resp.raise_for_status()
         result = resp.json()
-        if "error" in result:
-            raise RuntimeError(f"Odoo auth failed: {result['error']}")
-        self._uid = result["result"]
-        if not self._uid:
-            raise RuntimeError("Odoo authentication returned False (invalid credentials)")
-        logger.info(f"Authenticated as uid={self._uid}")
-        return self._uid
-
-    async def _ensure_auth(self) -> int:
-        if self._uid is None:
-            await self._authenticate()
-        return self._uid
-
-    @retry(
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        stop=stop_after_attempt(3),
-    )
-    async def _call_kw(
-        self,
-        model: str,
-        method: str,
-        args: list | None = None,
-        kwargs: dict | None = None,
-    ) -> Any:
-        """Execute execute_kw on Odoo model."""
-        uid = await self._ensure_auth()
-        payload = {
-            "jsonrpc": "2.0",
-            "method": "call",
-            "params": {
-                "service": "object",
-                "method": "execute_kw",
-                "args": [self.db, uid, self.api_key, model, method, args or [], kwargs or {}],
-            },
-            "id": 1,
-        }
-        resp = await self._client.post(f"{self.url}/web/dataset/call_kw", json=payload)
-        resp.raise_for_status()
-        result = resp.json()
-        if "error" in result:
-            raise RuntimeError(f"Odoo call failed: {result['error']}")
-        return result["result"]
+        # Handle both response formats: {"result": [...]} or [...] directly
+        if isinstance(result, dict):
+            if "error" in result:
+                raise RuntimeError(f"Odoo call failed: {result['error']}")
+            return result.get("result", result)
+        return result
 
     # ==================== Ticket Operations ====================
 
-    async def get_ticket(self, ticket_id: int) -> OdooTicket:
+    def get_ticket(self, ticket_id: int) -> OdooTicket:
         """Fetch ticket with all fields needed for processing."""
         fields = [
             "id", "name", "description", "partner_id", "team_id", "user_id",
-            "stage_id", "priority", "tag_ids", "create_date", "write_date", "message_ids"
+            "stage_id", "priority", "tag_ids", "create_date", "write_date"
         ]
-        result = await self._call_kw("helpdesk.ticket", "read", [[ticket_id]], {"fields": fields})
+        result = self._call("helpdesk.ticket", "search_read",
+            domain=[["id", "=", ticket_id]],
+            fields=fields,
+            limit=1
+        )
         if not result:
             raise ValueError(f"Ticket {ticket_id} not found")
         data = result[0]
         # Fetch messages separately for full body
-        messages = await self.get_ticket_messages(ticket_id)
+        messages = self.get_ticket_messages(ticket_id)
         data["message_ids"] = messages
         return OdooTicket(**data)
 
-    async def get_ticket_messages(self, ticket_id: int) -> list[dict]:
+    def get_ticket_messages(self, ticket_id: int) -> list[dict]:
         """Fetch mail.messages for a ticket."""
         domain = [
             ["model", "=", "helpdesk.ticket"],
@@ -137,23 +107,22 @@ class OdooClient:
             ["message_type", "in", ["comment", "email"]],
         ]
         fields = ["id", "body", "author_id", "email_from", "date", "subtype_id", "message_type"]
-        return await self._call_kw("mail.message", "search_read", [domain], {"fields": fields, "order": "date asc"})
-
-    async def add_log_note(self, ticket_id: int, body: str) -> int:
-        """Add an internal log note (comment) to ticket."""
-        # Use message_post on helpdesk.ticket
-        return await self._call_kw(
-            "helpdesk.ticket",
-            "message_post",
-            [[ticket_id]],
-            {
-                "body": body,
-                "message_type": "comment",
-                "subtype_xmlid": "mail.mt_note",
-            },
+        return self._call("mail.message", "search_read",
+            domain=domain,
+            fields=fields,
+            order="date asc"
         )
 
-    async def assign_ticket(self, ticket_id: int, user_id: int | None = None, team_id: int | None = None) -> bool:
+    def add_log_note(self, ticket_id: int, body: str) -> int:
+        """Add an internal log note (comment) to ticket."""
+        return self._call("helpdesk.ticket", "message_post",
+            ids=[ticket_id],
+            body=body,
+            message_type="comment",
+            subtype_xmlid="mail.mt_note",
+        )
+
+    def assign_ticket(self, ticket_id: int, user_id: int | None = None, team_id: int | None = None) -> bool:
         """Assign ticket to user and/or team."""
         vals = {}
         if user_id:
@@ -162,36 +131,78 @@ class OdooClient:
             vals["team_id"] = team_id
         if not vals:
             return False
-        await self._call_kw("helpdesk.ticket", "write", [[ticket_id], vals])
+        self._call("helpdesk.ticket", "write",
+            domain=[["id", "=", ticket_id]],
+            values=vals
+        )
         return True
 
-    async def get_user_id(self, login: str) -> int | None:
+    def get_user_id(self, login: str) -> int | None:
         """Get user ID by login email."""
-        result = await self._call_kw("res.users", "search_read", [[["login", "=", login]]], {"fields": ["id"], "limit": 1})
+        result = self._call("res.users", "search_read",
+            domain=[["login", "=", login]],
+            fields=["id"],
+            limit=1
+        )
         return result[0]["id"] if result else None
 
-    async def get_team_id(self, name: str) -> int | None:
+    def get_team_id(self, name: str) -> int | None:
         """Get helpdesk team ID by name."""
-        result = await self._call_kw("helpdesk.team", "search_read", [[["name", "=", name]]], {"fields": ["id"], "limit": 1})
+        result = self._call("helpdesk.team", "search_read",
+            domain=[["name", "=", name]],
+            fields=["id"],
+            limit=1
+        )
         return result[0]["id"] if result else None
 
-    async def search_tickets(self, domain: list, fields: list | None = None, limit: int = 100) -> list[dict]:
+    def search_tickets(self, domain: list, fields: list | None = None, limit: int = 100) -> list[dict]:
         """Search tickets with domain."""
         fields = fields or ["id", "name", "stage_id", "write_date", "message_ids"]
-        return await self._call_kw("helpdesk.ticket", "search_read", [domain], {"fields": fields, "limit": limit})
+        return self._call("helpdesk.ticket", "search_read",
+            domain=domain,
+            fields=fields,
+            limit=limit
+        )
 
-    async def get_ticket_by_key(self, key: str) -> OdooTicket | None:
+    def get_ticket_by_key(self, key: str) -> OdooTicket | None:
         """Find ticket by custom key (if you add one) or name."""
-        result = await self._call_kw("helpdesk.ticket", "search_read", [[["name", "=", key]]], {"fields": ["id"], "limit": 1})
+        result = self._call("helpdesk.ticket", "search_read",
+            domain=[["name", "=", key]],
+            fields=["id"],
+            limit=1
+        )
         if result:
-            return await self.get_ticket(result[0]["id"])
+            return self.get_ticket(result[0]["id"])
         return None
 
-    async def close(self):
-        await self._client.aclose()
+    # ==================== Polling Support ====================
 
-    async def __aenter__(self):
+    def get_new_tickets(self, since_write_date: str, limit: int = None) -> list[dict]:
+        """Get tickets created/updated since a given timestamp.
+        
+        Args:
+            since_write_date: ISO format datetime string (e.g., "2024-01-15 10:30:00")
+            limit: Max tickets to return
+        
+        Returns:
+            List of ticket dicts with basic fields
+        """
+        domain = [
+            ["write_date", ">=", since_write_date],
+        ]
+        fields = ["id", "name", "description", "stage_id", "team_id", "user_id", "tag_ids", "write_date", "create_date"]
+        return self._call("helpdesk.ticket", "search_read",
+            domain=domain,
+            fields=fields,
+            limit=limit or settings.polling_batch_size,
+            order="write_date asc"
+        )
+
+    def close(self):
+        self._client.close()
+
+    def __enter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

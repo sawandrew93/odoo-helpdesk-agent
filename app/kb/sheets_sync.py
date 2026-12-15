@@ -8,7 +8,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from app.config import settings
-from app.database import KBEntry as DBKBEntry, async_session_maker
+from app.database import KBEntry as DBKBEntry, get_session
 from app.kb.embeddings import embed_text
 from app.kb.models import KBEntry
 from app.kb.search import get_vector_client, VectorBackend
@@ -21,7 +21,7 @@ SCOPES = [
 ]
 
 
-async def fetch_sheets_rows() -> List[dict]:
+def fetch_sheets_rows() -> List[dict]:
     """Fetch all rows from Google Sheet as list of dicts."""
     creds_dict = settings.get_google_credentials()
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
@@ -51,9 +51,9 @@ def row_to_kb_entry(row: dict, row_idx: int) -> Optional[KBEntry]:
     return entry
 
 
-async def sync_to_pgvector(entries: List[KBEntry]) -> int:
+def sync_to_pgvector(entries: List[KBEntry]) -> int:
     """Upsert entries to PostgreSQL + pgvector."""
-    async with async_session_maker() as session:
+    with get_session() as session:
         count = 0
         for entry in entries:
             embedding = embed_text(entry.full_text)
@@ -71,14 +71,14 @@ async def sync_to_pgvector(entries: List[KBEntry]) -> int:
                 source_row_id=entry.source_row_id,
                 embedding=embedding,
             )
-            await session.merge(db_entry)
+            session.merge(db_entry)
             count += 1
-        await session.commit()
+        session.commit()
         logger.info(f"Upserted {count} entries to pgvector")
         return count
 
 
-async def sync_to_qdrant(entries: List[KBEntry]) -> int:
+def sync_to_qdrant(entries: List[KBEntry]) -> int:
     """Upsert entries to Qdrant."""
     client = get_vector_client()
     if client.backend != VectorBackend.QDRANT:
@@ -99,11 +99,11 @@ async def sync_to_qdrant(entries: List[KBEntry]) -> int:
     return len(points)
 
 
-async def sync_kb() -> int:
+def sync_kb() -> int:
     """Main sync function: Sheets → Vector DB."""
     logger.info("Starting KB sync from Google Sheets...")
 
-    rows = await fetch_sheets_rows()
+    rows = fetch_sheets_rows()
     entries = []
     for idx, row in enumerate(rows, 1):
         entry = row_to_kb_entry(row, idx)
@@ -117,19 +117,19 @@ async def sync_kb() -> int:
     logger.info(f"Processing {len(entries)} active KB entries")
 
     if settings.vector_backend == "pgvector":
-        return await sync_to_pgvector(entries)
+        return sync_to_pgvector(entries)
     elif settings.vector_backend == "qdrant":
-        return await sync_to_qdrant(entries)
+        return sync_to_qdrant(entries)
     else:
         raise ValueError(f"Unknown vector backend: {settings.vector_backend}")
 
 
-async def main():
+def main():
     """CLI entry point."""
     import sys
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        count = await sync_kb()
+        count = sync_kb()
         logger.info(f"KB sync completed: {count} entries processed")
     except Exception as e:
         logger.exception("KB sync failed")
@@ -137,5 +137,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    main()

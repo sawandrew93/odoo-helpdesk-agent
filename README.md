@@ -6,21 +6,53 @@ AI-powered automation for Odoo Helpdesk tickets:
 - **Smart Routing**: Assign to teams/users based on KB category or tags
 - **Drift Detection**: Compare AI suggestions vs human replies, suggest KB updates
 
+## What We've Built (Working Locally)
+
+✅ **Core Infrastructure**
+- Starlette-based API (port 8000) - lightweight, no FastAPI/pydantic v2 issues
+- PostgreSQL + pgvector in Docker (port 5432)
+- Qdrant vector database in Docker (port 6333)
+- Database tables auto-created: `kb_entries`, `kb_suggestions`, `processed_tickets`
+
+✅ **Odoo Integration** (Bearer token auth, no username needed)
+- Uses `/json/2` endpoint with `Authorization: bearer <API_KEY>`
+- Polling every 60s for new/updated tickets
+- Search, read, write, message_post operations
+- Tested: `200 OK` responses from Odoo SaaS v20
+
+✅ **Ticket Processing Pipeline**
+- Fetch ticket → Search KB (semantic) → Generate log note → Assign team/user → Track in DB
+- Idempotency via `processed_tickets` table
+- Manual processing endpoints for testing
+
+✅ **Knowledge Base Management**
+- Google Sheets → Vector DB sync job
+- Semantic search with cosine similarity (threshold: 0.75)
+- Configurable embedding models (default: `all-MiniLM-L6-v2`)
+
+✅ **Drift Detection**
+- Scheduled job checks recently closed tickets
+- Heuristic comparison (keyword overlap) between AI note and human reply
+- Saves suggestions to `kb_suggestions` table for review
+
+✅ **Assignment Routing**
+- Category-based routing (from KB match or ticket tags)
+- Configurable `ROUTING_RULES` in `app/agent/router.py`
+
 ## Architecture
 
 ```
-┌─────────────┐     Webhook      ┌──────────────┐     KB Search     ┌─────────────┐
-│   Odoo      │ ──────────────►  │  FastAPI     │ ──────────────►  │  Vector DB  │
-│  (SaaS v20) │   helpdesk.ticket│  (Agent)     │   (cosine sim)    │  (Qdrant/   │
-└─────────────┘                  └──────────────┘                   │  pgvector)  │
-       ▲                              │                              └─────────────┘
-       │                              │                                      ▲
-       │         Odoo JSON-RPC        │                                      │
-       └──────────────────────────────┘                                      │
-                                                                  ┌─────────┴─────────┐
-                                                                  │  Google Sheets  │
-                                                                  │  (KB Source)    │
-                                                                  └─────────────────┘
+┌─────────────┐     Polling (60s)     ┌──────────────────┐
+│   Odoo      │ ──────────────────►  │  Starlette API   │
+│  (SaaS v20) │   /json/2/...        │  (port 8000)     │
+└─────────────┘   Bearer token       └────────┬─────────┘
+                                               │
+                    ┌────────────┬─────────────┼─────────────┐
+                    ▼            ▼             ▼             ▼
+              ┌─────────┐  ┌───────────┐  ┌──────────┐  ┌──────────┐
+              │PostgreSQL│  │  Qdrant   │  │Google    │  │  Odoo    │
+              │+ pgvector│  │           │  │Sheets    │  │  API     │
+              └─────────┘  └───────────┘  └──────────┘  └──────────┘
 ```
 
 ## Quick Start (Local)
@@ -29,34 +61,54 @@ AI-powered automation for Odoo Helpdesk tickets:
 # 1. Clone and enter
 cd odoo-helpdesk-agent
 
-# 2. Run setup script
-chmod +x scripts/setup_local.sh
-./scripts/setup_local.sh
+# 2. Start infrastructure
+cd docker && docker compose up -d postgres qdrant
 
-# 3. Edit .env with your credentials
-#    - Odoo URL, DB, username, API key
-#    - Google Sheets URL
-#    - Place Google Service Account key at secrets/google-sa-key.json
+# 3. Set up Python environment
+cd ..
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 
-# 4. Create Google Sheet with KB columns (see below)
+# 4. Copy .env.example to .env and fill in your values
+cp .env.example .env
+# Edit .env with:
+#   ODOO_URL, ODOO_DB, ODOO_API_KEY
+#   GOOGLE_SHEETS_URL
+#   Place Google Service Account key at secrets/google-sa-key.json
 
-# 5. Sync KB
-cd docker && docker compose --profile jobs run --rm kb-sync
+# 5. Run the API
+python run_app.py
 
-# 6. Start API
-docker compose up api
+# 6. Test health
+curl http://localhost:8000/health
 
-# 7. Test
-curl -X POST http://localhost:8000/webhook/ticket \
-  -H "Content-Type: application/json" \
-  -d '{"id": 123}'
+# 7. Sync KB (after creating Google Sheet)
+curl -X POST http://localhost:8000/kb/sync
 
-# API docs: http://localhost:8000/docs
+# API docs not available (Starlette), use endpoints directly
 ```
 
-## Google Sheets KB Format
+## Next Steps (To Complete)
 
-Create a Google Sheet with these columns (case-insensitive):
+### 1. Configure Odoo Credentials
+Edit `.env`:
+```bash
+ODOO_URL=https://your-company.odoo.com
+ODOO_DB=your-company
+# No username needed - Bearer token auth only
+ODOO_API_KEY=your_api_key_here  # API key for dedicated user
+```
+
+**Odoo Setup:**
+1. Create dedicated user: Settings → Users → New
+   - Name: "AI Helpdesk Agent"
+   - Access Rights: Helpdesk / User
+2. Generate API Key: As that user → Preferences → API Keys → Generate
+3. Copy API key to `.env`
+
+### 2. Create Knowledge Base (Google Sheets)
+Create a Google Sheet with these columns:
 
 | Column | Required | Description |
 |--------|----------|-------------|
@@ -66,11 +118,53 @@ Create a Google Sheet with these columns (case-insensitive):
 | `solution` | Yes | Resolution steps |
 | `category` | No | Routing category (matches `ROUTING_RULES`) |
 | `tags` | No | Comma-separated keywords |
-| `assigned_team` | No | Default team for this KB entry |
-| `assigned_user` | No | Default user for this KB entry |
+| `assigned_team` | No | Default team |
+| `assigned_user` | No | Default user |
 | `status` | No | `active`, `draft`, `archived` (default: `active`) |
 
 **Important**: Share the sheet with your Google Service Account email (from `secrets/google-sa-key.json`).
+
+### 3. Add Google Service Account Key
+1. Google Cloud Console → IAM → Service Accounts → Create Key (JSON)
+2. Save as `secrets/google-sa-key.json`
+
+### 4. Run KB Sync
+```bash
+curl -X POST http://localhost:8000/kb/sync
+# Or: python -m jobs.kb_sync
+```
+
+### 5. Configure Routing Rules
+Edit `app/agent/router.py`:
+```python
+ROUTING_RULES = {
+    "account_access": {"team": "IT Support", "user": "it@company.com"},
+    "billing": {"team": "Finance", "user": "finance@company.com"},
+    "technical": {"team": "Engineering", "user": "eng@company.com"},
+    "default": {"team": "Helpdesk", "user": "helpdesk@company.com"},
+}
+```
+
+### 6. Test Full Pipeline
+```bash
+# Test Odoo connection
+curl http://localhost:8000/odoo/test
+
+# Test polling (fetches recent tickets)
+curl http://localhost:8000/odoo/poll-test
+
+# Manually process a ticket
+curl -X POST http://localhost:8000/tickets/123/process
+```
+
+### 7. Enable Drift Detection (Optional)
+```bash
+# Run drift check manually
+curl -X POST http://localhost:8000/drift/check
+
+# View suggestions
+curl http://localhost:8000/drift/suggestions
+```
 
 ## Configuration
 
@@ -80,118 +174,44 @@ All settings via `.env` (see `.env.example`):
 |----------|-------------|
 | `ODOO_URL` | Odoo SaaS URL (e.g., `https://mycompany.odoo.com`) |
 | `ODOO_DB` | Database name |
-| `ODOO_USERNAME` | Dedicated agent user login |
-| `ODOO_API_KEY` | API key from user preferences |
-| `DATABASE_URL` | PostgreSQL connection (local: `postgresql+asyncpg://postgres:postgres@localhost:5432/odoo_agent`) |
+| `ODOO_API_KEY` | API key from dedicated user preferences |
+| `DATABASE_URL` | PostgreSQL connection |
 | `VECTOR_BACKEND` | `qdrant` or `pgvector` |
 | `QDRANT_URL` | Qdrant endpoint (local: `http://localhost:6333`) |
 | `GOOGLE_SHEETS_URL` | Full Google Sheets URL |
 | `GOOGLE_SERVICE_ACCOUNT_KEY_PATH` | Path to service account JSON |
 | `SIMILARITY_THRESHOLD` | Minimum cosine similarity (default: 0.75) |
 | `TOP_K_MATCHES` | Max KB results (default: 3) |
-
-## Odoo Setup
-
-1. **Create dedicated user**: Settings → Users → New
-   - Name: "AI Helpdesk Agent"
-   - Login: `agent@yourcompany.com`
-   - Access Rights: Helpdesk / User (or Administrator for full access)
-2. **Generate API Key**: As that user, go to Preferences → API Keys → Generate
-3. **Configure Webhook** (in Odoo):
-   - Settings → Technical → Webhooks → New
-   - Model: `helpdesk.ticket`
-   - Events: `On Creation`, `On Update`
-   - URL: `https://your-agent-url/webhook/ticket`
-   - Secret: (optional, add validation later)
-
-## Local Development
-
-```bash
-# Run tests
-cd odoo-helpdesk-agent
-pip install -e ".[dev]"
-pytest -v
-
-# Run API with hot reload (outside Docker)
-uvicorn app.main:app --reload --port 8000
-
-# Run jobs manually
-python -m jobs.kb_sync
-python -m jobs.drift_check
-```
-
-## Huawei Cloud Deployment
-
-```bash
-# Build deployment packages
-chmod +x scripts/deploy_huawei.sh
-./scripts/deploy_huawei.sh
-
-# Creates in build_huawei/:
-# - api.zip        → FunctionGraph HTTP function
-# - kb_sync.zip    → FunctionGraph Timer (daily 2 AM)
-# - drift_check.zip → FunctionGraph Timer (daily 3 AM)
-```
-
-### Huawei Resources Needed
-
-| Resource | Purpose |
-|----------|---------|
-| **FunctionGraph** | Serverless functions (API, KB Sync, Drift Check) |
-| **RDS PostgreSQL** | Primary DB + pgvector extension |
-| **CCE (Kubernetes)** | Qdrant vector DB (or use pgvector-only mode) |
-| **VPC** | Network isolation for RDS/CCE |
-| **Secret Manager** | Store credentials securely |
-
-### FunctionGraph Configuration
-
-1. **API Function**:
-   - Runtime: Python 3.10
-   - Handler: `main.handler`
-   - ZIP: `api.zip`
-   - Trigger: HTTP
-   - Env vars: All from `.env`
-   - VPC: Attach to RDS/CCE VPC
-
-2. **KB Sync Function**:
-   - Runtime: Python 3.10
-   - Handler: `main.handler`
-   - ZIP: `kb_sync.zip`
-   - Trigger: Timer (Cron: `0 2 * * *`)
-
-3. **Drift Check Function**:
-   - Runtime: Python 3.10
-   - Handler: `main.handler`
-   - ZIP: `drift_check.zip`
-   - Trigger: Timer (Cron: `0 3 * * *`)
+| `POLLING_ENABLED` | Enable/disable polling (default: true) |
+| `POLLING_INTERVAL_SECONDS` | Poll interval (default: 60) |
 
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/health` | Health check |
-| `POST` | `/webhook/ticket` | Odoo webhook receiver |
+| `GET` | `/health` | Health check (DB, Vector DB, Poller) |
 | `POST` | `/tickets/{id}/process` | Manual ticket processing |
-| `POST` | `/kb/sync` | Trigger KB sync |
-| `GET` | `/kb/search?q=...` | Search KB |
+| `POST` | `/tickets/batch-process` | Process multiple tickets |
+| `POST` | `/kb/sync` | Trigger KB sync from Google Sheets |
+| `GET` | `/kb/search?q=...` | Search KB directly |
 | `POST` | `/drift/check` | Trigger drift check |
 | `GET` | `/drift/suggestions` | List drift suggestions |
 | `POST` | `/drift/suggestions/{id}/approve` | Approve suggestion |
+| `GET` | `/poller/status` | Poller statistics |
 | `GET` | `/odoo/test` | Test Odoo connection |
+| `GET` | `/odoo/poll-test` | Test polling fetch |
 
-## Customization
+## Running Jobs Manually
 
-### Routing Rules
-Edit `app/agent/router.py`:
-```python
-ROUTING_RULES = {
-    "your_category": {"team": "Your Team", "user": "user@company.com"},
-    # ...
-}
+```bash
+# Sync KB from Google Sheets
+python -m jobs.kb_sync
+
+# Check drift on closed tickets
+python -m jobs.drift_check
 ```
 
-### Drift Detection
-Replace `llm_compare` in `app/agent/drift.py` with your LLM (OpenAI, Anthropic, local).
+## Customization
 
 ### Embedding Model
 Change `EMBEDDING_MODEL` in `.env`:
@@ -199,41 +219,47 @@ Change `EMBEDDING_MODEL` in `.env`:
 - `BAAI/bge-small-en-v1.5` (384-dim, better quality)
 - `intfloat/multilingual-e5-small` (multilingual)
 
+### Drift Detection
+Replace `llm_compare` in `app/agent/drift.py` with your LLM (OpenAI, Anthropic, local).
+
 ## Project Structure
 
 ```
 odoo-helpdesk-agent/
-├── app/                    # Main FastAPI application
-│   ├── main.py             # Entry point + routes
-│   ├── config.py           # Settings
+├── app/                    # Main Starlette application
+│   ├── main.py             # (Legacy FastAPI entry - not used)
+│   ├── starlette_app.py    # Actual entry point + routes
+│   ├── config.py           # Settings (no pydantic)
 │   ├── database.py         # SQLAlchemy + pgvector models
-│   ├── odoo_client.py      # Odoo JSON-RPC client
+│   ├── odoo_client.py      # Odoo /json/2 client (Bearer token)
+│   ├── pydantic_patch.py   # Compatibility patch
 │   ├── kb/                 # Knowledge base module
 │   │   ├── models.py       # KBEntry, KBMatch
 │   │   ├── embeddings.py   # Sentence-transformers
 │   │   ├── sheets_sync.py  # Google Sheets → Vector DB
 │   │   └── search.py       # Vector search (Qdrant/pgvector)
 │   ├── agent/              # Ticket processing
-│   │   ├── handler.py      # Webhook + pipeline
+│   │   ├── handler.py      # Pipeline + webhook handler
 │   │   ├── responder.py    # Log note generation
 │   │   ├── router.py       # Assignment routing
-│   │   └── drift.py        # Drift detection
-│   └── schemas.py          # Pydantic models
+│   │   ├── drift.py        # Drift detection
+│   │   └── poller.py       # Background polling loop
+│   └── schemas.py          # Response models
 ├── jobs/                   # CLI jobs
 │   ├── kb_sync.py
 │   └── drift_check.py
-├── tests/                  # Unit tests
 ├── docker/                 # Docker configs
 │   ├── Dockerfile
 │   ├── Dockerfile.jobs
 │   ├── docker-compose.yml
 │   └── init-pgvector.sql
 ├── scripts/
-│   ├── setup_local.sh      # One-command local setup
+│   ├── setup_native.sh     # Native Ubuntu setup
+│   ├── start_services.sh   # Start API + poller
 │   └── deploy_huawei.sh    # Huawei deployment helper
+├── run_app.py              # Main entry point
 ├── .env.example
 ├── requirements.txt
-├── pyproject.toml
 └── README.md
 ```
 
