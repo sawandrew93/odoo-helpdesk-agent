@@ -113,14 +113,18 @@ class OdooClient:
             order="date asc"
         )
 
-    def add_log_note(self, ticket_id: int, body: str) -> int:
-        """Add an internal log note (comment) to ticket."""
-        return self._call("helpdesk.ticket", "message_post",
-            ids=[ticket_id],
-            body=body,
-            message_type="comment",
-            subtype_xmlid="mail.mt_note",
-        )
+    def add_log_note(self, ticket_id: int, body: str, author_id: int | None = None) -> int:
+        """Add an internal log note (comment) to ticket with HTML support."""
+        payload = {
+            "ids": [ticket_id],
+            "body": body,
+            "body_is_html": True,
+            "message_type": "comment",
+            "subtype_xmlid": "mail.mt_note",
+        }
+        if author_id is not None:
+            payload["author_id"] = author_id
+        return self._call("helpdesk.ticket", "message_post", **payload)
 
     def assign_ticket(self, ticket_id: int, user_id: int | None = None, team_id: int | None = None) -> bool:
         """Assign ticket to user and/or team."""

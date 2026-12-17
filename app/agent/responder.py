@@ -2,7 +2,6 @@
 # Generate HTML-formatted log note content based on KB matches
 from typing import List
 
-from app.config import settings
 from app.kb.models import KBMatch
 from app.odoo_client import OdooTicket
 
@@ -15,6 +14,20 @@ def _safe_description(ticket: OdooTicket) -> str:
     return str(desc)
 
 
+def _escape_html(text: str) -> str:
+    """Escape HTML special characters to prevent broken rendering/XSS."""
+    if not text:
+        return ""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+
+
 def _format_solution_steps(solution: str) -> str:
     """Format solution as numbered HTML list."""
     if not solution:
@@ -25,23 +38,22 @@ def _format_solution_steps(solution: str) -> str:
     else:
         # Split by newlines or numbered patterns
         steps = [s.strip() for s in solution.split("\n") if s.strip()]
-    
+
     html = "<ol>"
     for step in steps:
         # Clean up any existing numbering
         clean_step = step.lstrip("0123456789.- ")
-        html += f"<li>{clean_step}</li>"
+        html += f"<li>{_escape_html(clean_step)}</li>"
     html += "</ol>"
     return html
 
 
 def generate_log_note(ticket: OdooTicket, matches: List[KBMatch]) -> str:
     """
-    Generate HTML-formatted log note body for the ticket.
-    Includes AI prefix for drift detection identification.
+    Generate clean, classic HTML-formatted log note body for the ticket.
+    No icons, no background colors, no AI prefix in visible content.
+    An invisible HTML comment marker is included for drift detection.
     """
-    prefix = settings.agent_log_prefix
-
     if not matches:
         return _generate_no_match_note(ticket)
 
@@ -50,91 +62,84 @@ def generate_log_note(ticket: OdooTicket, matches: List[KBMatch]) -> str:
     entry = best.entry
 
     html_parts = [
-        f'<div style="font-family: Arial, sans-serif; line-height: 1.6;">',
-        f'<p><strong>{prefix}Found similar issue in knowledge base (match: {best.score:.0%}).</strong></p>',
-        f'<hr style="border: 1px solid #e0e0e0; margin: 15px 0;">',
-        
+        '<div style="font-family: Arial, sans-serif; line-height: 1.6;">',
+        # Invisible marker for drift detection (not rendered in Odoo)
+        '<!-- AI_AGENT_NOTE -->',
+        f'<p><strong>Found similar issue in knowledge base (match: {best.score:.0%}).</strong></p>',
+        '<hr>',
         # KB Entry Reference
-        f'<div style="background-color: #f8f9fa; padding: 15px; border-radius: 5px; margin-bottom: 15px;">',
-        f'  <h3 style="margin: 0 0 10px 0; color: #2c3e50;">📚 KB Entry: {entry.id} - {entry.title}</h3>',
-        f'  <p style="margin: 5px 0;"><strong>Category:</strong> {entry.category}</p>',
-        f'  <p style="margin: 5px 0;"><strong>Tags:</strong> {", ".join(entry.tags) if entry.tags else "N/A"}</p>',
-        f'</div>',
-        
+        f'<h3>KB Entry: {_escape_html(entry.id)} - {_escape_html(entry.title)}</h3>',
+        f'<p><strong>Category:</strong> {_escape_html(entry.category or "N/A")}</p>',
+        f'<p><strong>Tags:</strong> {_escape_html(", ".join(entry.tags) if entry.tags else "N/A")}</p>',
         # Root Cause
-        f'<div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin-bottom: 15px;">',
-        f'  <h4 style="margin: 0 0 10px 0; color: #856404;">🔍 Root Cause</h4>',
-        f'  <p style="margin: 0;">{entry.root_cause or "Not specified"}</p>',
-        f'</div>',
-        
+        f'<h4>Root Cause</h4>',
+        f'<p>{_escape_html(entry.root_cause or "Not specified")}</p>',
         # Suggested Solution
-        f'<div style="background-color: #d4edda; border-left: 4px solid #28a745; padding: 15px; margin-bottom: 15px;">',
-        f'  <h4 style="margin: 0 0 10px 0; color: #155724;">✅ Suggested Resolution Steps</h4>',
-        f'  {_format_solution_steps(entry.solution)}',
-        f'</div>',
+        f'<h4>Suggested Resolution Steps</h4>',
+        f'{_format_solution_steps(entry.solution)}',
     ]
 
     # Other possible matches
     if len(matches) > 1:
-        html_parts.append('<div style="margin-top: 20px;">')
-        html_parts.append('<h4 style="color: #495057;">📋 Other Possible Matches</h4>')
-        html_parts.append('<ul style="padding-left: 20px;">')
+        html_parts.append('<h4>Other Possible Matches</h4>')
+        html_parts.append('<ul>')
         for m in matches[1:]:
-            html_parts.append(f'<li><strong>{m.entry.id}</strong>: {m.entry.title} (match: {m.score:.0%})</li>')
+            html_parts.append(
+                f'<li><strong>{_escape_html(m.entry.id)}</strong>: '
+                f'{_escape_html(m.entry.title)} (match: {m.score:.0%})</li>'
+            )
         html_parts.append('</ul>')
-        html_parts.append('</div>')
 
-    # Internal Notes Section (for internal users only)
-    html_parts.append('<hr style="border: 1px dashed #dee2e6; margin: 20px 0;">')
-    html_parts.append('<div style="background-color: #f8f9fa; padding: 15px; border-radius: 5px;">')
-    html_parts.append('<h4 style="margin: 0 0 10px 0; color: #6c757d;">🔒 Internal Review Notes</h4>')
-    html_parts.append(f'<p style="margin: 5px 0;"><strong>KB Match Confidence:</strong> {best.score:.0%}</p>')
-    html_parts.append(f'<p style="margin: 5px 0;"><strong>Suggested Team:</strong> {best.entry.assigned_team or "N/A"}</p>')
-    html_parts.append(f'<p style="margin: 5px 0;"><strong>Suggested Assignee:</strong> {best.entry.assigned_user or "N/A"}</p>')
-    html_parts.append(f'<p style="margin: 5px 0;"><strong>Risk Level:</strong> {best.entry.risk_level or "Medium"}</p>')
+    # Internal Review Notes
+    html_parts.append('<hr>')
+    html_parts.append('<h4>Internal Review Notes</h4>')
+    html_parts.append(f'<p><strong>KB Match Confidence:</strong> {best.score:.0%}</p>')
+    html_parts.append(f'<p><strong>Suggested Team:</strong> {_escape_html(best.entry.assigned_team or "N/A")}</p>')
+    html_parts.append(f'<p><strong>Suggested Assignee:</strong> {_escape_html(best.entry.assigned_user or "N/A")}</p>')
+    html_parts.append(f'<p><strong>Risk Level:</strong> {_escape_html(best.entry.risk_level or "Medium")}</p>')
     if best.entry.compliance_notes:
-        html_parts.append(f'<p style="margin: 5px 0;"><strong>Compliance:</strong> {best.entry.compliance_notes}</p>')
-    html_parts.append(f'<p style="margin: 5px 0;"><strong>Prerequisites:</strong> {best.entry.prerequisites or "Standard access"}</p>')
-    html_parts.append('</div>')
+        html_parts.append(f'<p><strong>Compliance:</strong> {_escape_html(best.entry.compliance_notes)}</p>')
+    html_parts.append(f'<p><strong>Prerequisites:</strong> {_escape_html(best.entry.prerequisites or "Standard access")}</p>')
 
     # Customer Draft Response
-    html_parts.append('<hr style="border: 1px dashed #dee2e6; margin: 20px 0;">')
-    html_parts.append('<div style="background-color: #e7f3ff; border-left: 4px solid #007bff; padding: 15px; border-radius: 5px;">')
-    html_parts.append('<h4 style="margin: 0 0 10px 0; color: #004085;">💬 Customer Draft Response</h4>')
-    html_parts.append('<p style="margin: 0;">Based on the matched KB articles, here\'s a suggested response to the customer:</p>')
-    html_parts.append('<blockquote style="margin: 10px 0; padding: 10px 15px; background: white; border-radius: 4px;">')
+    html_parts.append('<hr>')
+    html_parts.append('<h4>Customer Draft Response</h4>')
+    html_parts.append('<p>Based on the matched KB articles, here\'s a suggested response to the customer:</p>')
+    html_parts.append('<blockquote>')
     html_parts.append(_generate_customer_draft(entry))
     html_parts.append('</blockquote>')
-    html_parts.append('</div>')
 
     # Footer
-    html_parts.append('<hr style="border: 1px solid #e0e0e0; margin: 15px 0;">')
-    html_parts.append(f'<p style="margin: 0; font-size: 12px; color: #6c757d;"><em>Auto-generated by AI Agent. Please review and adapt as needed.</em></p>')
-    html_parts.append(f'<p style="margin: 5px 0 0 0; font-size: 11px; color: #adb5bd;">KB Entry: {entry.id} | Match: {best.score:.0%} | Category: {entry.category}</p>')
+    html_parts.append('<hr>')
+    html_parts.append(
+        f'<p style="font-size: 12px;"><em>Auto-generated. Please review and adapt as needed.</em></p>'
+    )
+    html_parts.append(
+        f'<p style="font-size: 11px;">KB Entry: {_escape_html(entry.id)} | '
+        f'Match: {best.score:.0%} | Category: {_escape_html(entry.category or "N/A")}</p>'
+    )
     html_parts.append('</div>')
 
     return "\n".join(html_parts)
 
 
 def _generate_no_match_note(ticket: OdooTicket) -> str:
-    """Generate 'no match' draft note with HTML formatting."""
-    prefix = settings.agent_log_prefix
+    """Generate 'no match' draft note with clean HTML formatting."""
     safe_desc = _safe_description(ticket)
 
     return f"""
 <div style="font-family: Arial, sans-serif; line-height: 1.6;">
-    <p><strong>{prefix}No similar ticket found in knowledge base.</strong></p>
-    <hr style="border: 1px solid #e0e0e0; margin: 15px 0;">
-    <p><strong>Ticket:</strong> {ticket.name}</p>
-    <p><strong>Description:</strong> {safe_desc[:500]}{"..." if len(safe_desc) > 500 else ""}</p>
-    <hr style="border: 1px solid #e0e0e0; margin: 15px 0;">
-    <div style="background-color: #f8f9fa; padding: 15px; border-radius: 5px;">
-        <h4 style="margin: 0 0 10px 0; color: #6c757d;">🔒 Internal Notes</h4>
-        <p style="margin: 5px 0;"><strong>Status:</strong> No KB match found</p>
-        <p style="margin: 5px 0;"><strong>Suggested Action:</strong> Create new KB entry from resolution</p>
-    </div>
-    <hr style="border: 1px solid #e0e0e0; margin: 15px 0;">
-    <p style="margin: 0; font-size: 12px; color: #6c757d;"><em>Auto-generated by AI Agent. Please review and adapt as needed.</em></p>
+<!-- AI_AGENT_NOTE -->
+<p><strong>No similar ticket found in knowledge base.</strong></p>
+<hr>
+<p><strong>Ticket:</strong> {_escape_html(ticket.name)}</p>
+<p><strong>Description:</strong> {_escape_html(safe_desc[:500])}{"..." if len(safe_desc) > 500 else ""}</p>
+<hr>
+<h4>Internal Notes</h4>
+<p><strong>Status:</strong> No KB match found</p>
+<p><strong>Suggested Action:</strong> Create new KB entry from resolution</p>
+<hr>
+<p style="font-size: 12px;"><em>Auto-generated. Please review and adapt as needed.</em></p>
 </div>
 """
 
@@ -149,21 +154,3 @@ If this resolves your issue, please let us know. If you need further assistance,
 
 Best regards,
 Support Team"""
-
-
-def _format_solution_steps(solution: str) -> str:
-    """Format solution as numbered HTML list."""
-    if not solution:
-        return "<p>No specific steps available.</p>"
-    
-    if isinstance(solution, list):
-        steps = solution
-    else:
-        steps = [s.strip() for s in solution.split("\n") if s.strip()]
-    
-    html = "<ol>"
-    for step in steps:
-        clean_step = step.lstrip("0123456789.- ")
-        html += f"<li>{clean_step}</li>"
-    html += "</ol>"
-    return html

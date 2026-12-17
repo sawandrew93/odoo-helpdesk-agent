@@ -81,9 +81,14 @@ def process_ticket(ticket_id: int) -> ProcessingResult:
         else:
             log_note = generate_draft_note(ticket)
 
-        odoo.add_log_note(ticket_id, log_note)
+        # Attribute the note to the dedicated API user (if configured)
+        author_id = None
+        if settings.odoo_api_user_login:
+            author_id = odoo.get_user_id(settings.odoo_api_user_login)
+
+        odoo.add_log_note(ticket_id, log_note, author_id=author_id)
         log_note_added = True
-        logger.info(f"Added log note to ticket {ticket_id}")
+        logger.info(f"Added log note to ticket {ticket_id} (author_id={author_id})")
 
         # 4. Assign ticket
         routing = route_ticket(

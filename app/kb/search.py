@@ -51,7 +51,7 @@ def get_vector_client() -> VectorClient:
         except Exception:
             _vector_client.client.create_collection(
                 collection_name="kb_entries",
-                vectors_config={"size": 384, "distance": "Cosine"},
+                vectors_config={"size": 768, "distance": "Cosine"},  # nomic-embed-text produces 768-dim vectors
             )
             logger.info("Created Qdrant collection: kb_entries")
 
@@ -101,6 +101,11 @@ class QdrantSearch(VectorSearch):
                 assigned_team=payload.get("assigned_team"),
                 assigned_user=payload.get("assigned_user"),
                 status=payload.get("status", "active"),
+                root_cause=payload.get("root_cause"),
+                risk_level=payload.get("risk_level"),
+                compliance_notes=payload.get("compliance_notes"),
+                prerequisites=payload.get("prerequisites"),
+                confidence_score=payload.get("confidence_score"),
             )
             matches.append(KBMatch(entry=entry, score=hit.score))
         return matches
@@ -122,6 +127,7 @@ class PgVectorSearch(VectorSearch):
         # Use CAST function instead of :: cast to avoid parameter binding issues
         sql = text("""
             SELECT id, title, problem, solution, category, tags, assigned_team, assigned_user, status,
+                   root_cause, risk_level, compliance_notes, prerequisites, confidence_score,
                    1 - (embedding <=> CAST(:query_vector AS vector)) AS similarity
             FROM kb_entries
             WHERE status = 'active' AND embedding IS NOT NULL
@@ -144,6 +150,11 @@ class PgVectorSearch(VectorSearch):
                     assigned_team=row.assigned_team,
                     assigned_user=row.assigned_user,
                     status=row.status,
+                    root_cause=row.root_cause,
+                    risk_level=row.risk_level,
+                    compliance_notes=row.compliance_notes,
+                    prerequisites=row.prerequisites,
+                    confidence_score=row.confidence_score,
                 )
                 matches.append(KBMatch(entry=entry, score=row.similarity))
             return matches

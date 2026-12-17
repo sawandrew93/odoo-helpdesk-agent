@@ -60,6 +60,8 @@ class Settings:
         self.odoo_db = _get_env("ODOO_DB")
         # Username not needed - API key only authentication via /json/2 endpoint
         self.odoo_api_key = _get_env("ODOO_API_KEY")
+        # Dedicated API user login (optional) - used to attribute AI log notes to this user
+        self.odoo_api_user_login = os.getenv("ODOO_API_USER_LOGIN")
 
         # Polling settings
         self.polling_enabled = _get_env_bool("POLLING_ENABLED", True)

@@ -23,6 +23,13 @@ class KBEntry:
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
+    # Additional fields used by responder and drift detection
+    root_cause: Optional[str] = None
+    risk_level: Optional[str] = None
+    compliance_notes: Optional[str] = None
+    prerequisites: Optional[str] = None
+    confidence_score: Optional[float] = None
+
     @property
     def full_text(self) -> str:
         """Combined text for embedding/search."""
@@ -44,6 +51,11 @@ class KBEntry:
             "status": self.status,
             "source_url": self.source_url,
             "source_row_id": self.source_row_id,
+            "root_cause": self.root_cause,
+            "risk_level": self.risk_level,
+            "compliance_notes": self.compliance_notes,
+            "prerequisites": self.prerequisites,
+            "confidence_score": self.confidence_score,
         }
 
     @classmethod
@@ -60,6 +72,11 @@ class KBEntry:
             assigned_user=row.get("assigned_user"),
             status=row.get("status", "active"),
             source_row_id=row_id,
+            root_cause=row.get("root_cause"),
+            risk_level=row.get("risk_level"),
+            compliance_notes=row.get("compliance_notes"),
+            prerequisites=row.get("prerequisites"),
+            confidence_score=float(row.get("confidence_score", 0.8)) if row.get("confidence_score") else None,
         )
 
 

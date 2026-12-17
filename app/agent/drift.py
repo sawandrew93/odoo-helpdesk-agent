@@ -21,19 +21,34 @@ class DriftResult:
     suggestion: dict
 
 
-def extract_ai_note(messages: List[dict]) -> Optional[str]:
-    """Find the AI agent's log note in ticket messages."""
-    prefix = settings.agent_log_prefix
+def extract_ai_note(messages: List[dict], api_user_id: int | None = None) -> Optional[str]:
+    """Find the AI agent's log note in ticket messages.
+
+    Identifies AI notes by:
+    1. The invisible HTML comment marker <!-- AI_AGENT_NOTE --> (reliable)
+    2. The author_id matching the dedicated API user (if configured)
+    """
     for msg in messages:
         body = msg.get("body", "")
-        if prefix in body:
+        author = msg.get("author_id", [])
+        msg_author_id = author[0] if isinstance(author, (list, tuple)) and len(author) > 0 else None
+
+        # Check for invisible HTML comment marker
+        if "<!-- AI_AGENT_NOTE -->" in body:
             # Clean HTML tags
             clean = re.sub(r"<[^>]+>", "", body)
             return clean.strip()
+
+        # Check if authored by the dedicated API user
+        if api_user_id is not None and msg_author_id == api_user_id:
+            clean = re.sub(r"<[^>]+>", "", body)
+            if clean.strip():
+                return clean.strip()
+
     return None
 
 
-def extract_human_replies(messages: List[dict], ai_note_date: str = None) -> List[str]:
+def extract_human_replies(messages: List[dict], ai_note_date: str = None, api_user_id: int | None = None) -> List[str]:
     """Extract human replies after AI note (or all if no date)."""
     replies = []
     for msg in messages:
@@ -42,12 +57,15 @@ def extract_human_replies(messages: List[dict], ai_note_date: str = None) -> Lis
         author = msg.get("author_id", [])
         date_str = msg.get("date", "")
 
-        # Skip AI notes and system messages
-        if settings.agent_log_prefix in body:
+        # Skip AI notes (HTML comment marker or API user author)
+        if "<!-- AI_AGENT_NOTE -->" in body:
             continue
+        if api_user_id is not None:
+            msg_author_id = author[0] if isinstance(author, (list, tuple)) and len(author) > 0 else None
+            if msg_author_id == api_user_id:
+                continue
         if msg_type in ["notification", "system"]:
             continue
-        # Skip if author is the bot user (would need bot user ID)
 
         # If we have AI note date, only take replies after
         if ai_note_date and date_str:
@@ -134,20 +152,23 @@ def llm_compare(ai_note: str, human_replies: List[str]) -> DriftResult:
 #     return DriftResult(**json.loads(response.choices[0].message.content))
 
 
-def check_drift_for_ticket(odoo: OdooClient, ticket: OdooTicket) -> Optional[DriftResult]:
+def check_drift_for_ticket(odoo: OdooClient, ticket: OdooTicket, api_user_id: int | None = None) -> Optional[DriftResult]:
     """Check drift for a single closed ticket."""
-    ai_note = extract_ai_note(ticket.message_ids)
+    ai_note = extract_ai_note(ticket.message_ids, api_user_id=api_user_id)
     if not ai_note:
         return None
 
     # Find AI note date for filtering replies after
     ai_note_date = None
     for msg in ticket.message_ids:
-        if settings.agent_log_prefix in msg.get("body", ""):
+        body = msg.get("body", "")
+        author = msg.get("author_id", [])
+        msg_author_id = author[0] if isinstance(author, (list, tuple)) and len(author) > 0 else None
+        if "<!-- AI_AGENT_NOTE -->" in body or (api_user_id is not None and msg_author_id == api_user_id):
             ai_note_date = msg.get("date")
             break
 
-    human_replies = extract_human_replies(ticket.message_ids, ai_note_date)
+    human_replies = extract_human_replies(ticket.message_ids, ai_note_date, api_user_id=api_user_id)
     return llm_compare(ai_note, human_replies)
 
 
@@ -157,6 +178,11 @@ def run_drift_check() -> int:
 
     odoo = OdooClient.from_env()
     try:
+        # Get dedicated API user ID (if configured) for identifying AI notes
+        api_user_id = None
+        if settings.odoo_api_user_login:
+            api_user_id = odoo.get_user_id(settings.odoo_api_user_login)
+
         # Find tickets closed in last N hours that have AI notes
         since = datetime.utcnow() - timedelta(hours=settings.drift_check_hours)
         since_str = since.strftime("%Y-%m-%d %H:%M:%S")
@@ -182,7 +208,7 @@ def run_drift_check() -> int:
 
             # Fetch full ticket with messages
             ticket = odoo.get_ticket(t_data["id"])
-            drift = check_drift_for_ticket(odoo, ticket)
+            drift = check_drift_for_ticket(odoo, ticket, api_user_id=api_user_id)
 
             if drift and drift.significant:
                 # Save suggestion
@@ -190,8 +216,8 @@ def run_drift_check() -> int:
                     suggestion = KBSuggestion(
                         ticket_id=ticket.id,
                         ticket_title=ticket.name,
-                        ai_log_note=extract_ai_note(ticket.message_ids) or "",
-                        human_reply="\n---\n".join(extract_human_replies(ticket.message_ids)),
+                        ai_log_note=extract_ai_note(ticket.message_ids, api_user_id=api_user_id) or "",
+                        human_reply="\n---\n".join(extract_human_replies(ticket.message_ids, api_user_id=api_user_id)),
                         drift_summary=drift.summary,
                         suggested_kb_entry=drift.suggestion,
                         status="pending",
