@@ -1,59 +1,31 @@
 # Odoo Helpdesk AI Agent
 
 AI-powered automation for Odoo Helpdesk tickets:
-- **KB Search**: Semantic search against Google Sheets knowledge base
-- **Auto-Response**: Log notes with suggested solutions
-- **Smart Routing**: Assign to teams/users based on KB category or tags
+- **KB Search**: Semantic search against knowledge base using pgvector
+- **Auto-Response**: Rich HTML log notes with suggested solutions
+- **Smart Routing**: Auto-assign to teams/users based on KB category
 - **Drift Detection**: Compare AI suggestions vs human replies, suggest KB updates
-
-## What We've Built (Working Locally)
-
-✅ **Core Infrastructure**
-- Starlette-based API (port 8000) - lightweight, no FastAPI/pydantic v2 issues
-- PostgreSQL + pgvector in Docker (port 5432)
-- Qdrant vector database in Docker (port 6333)
-- Database tables auto-created: `kb_entries`, `kb_suggestions`, `processed_tickets`
-
-✅ **Odoo Integration** (Bearer token auth, no username needed)
-- Uses `/json/2` endpoint with `Authorization: bearer <API_KEY>`
-- Polling every 60s for new/updated tickets
-- Search, read, write, message_post operations
-- Tested: `200 OK` responses from Odoo SaaS v20
-
-✅ **Ticket Processing Pipeline**
-- Fetch ticket → Search KB (semantic) → Generate log note → Assign team/user → Track in DB
-- Idempotency via `processed_tickets` table
-- Manual processing endpoints for testing
-
-✅ **Knowledge Base Management**
-- Google Sheets → Vector DB sync job
-- Semantic search with cosine similarity (threshold: 0.75)
-- Configurable embedding models (default: `all-MiniLM-L6-v2`)
-
-✅ **Drift Detection**
-- Scheduled job checks recently closed tickets
-- Heuristic comparison (keyword overlap) between AI note and human reply
-- Saves suggestions to `kb_suggestions` table for review
-
-✅ **Assignment Routing**
-- Category-based routing (from KB match or ticket tags)
-- Configurable `ROUTING_RULES` in `app/agent/router.py`
 
 ## Architecture
 
 ```
 ┌─────────────┐     Polling (60s)     ┌──────────────────┐
 │   Odoo      │ ──────────────────►  │  Starlette API   │
-│  (SaaS v20) │   /json/2/...        │  (port 8000)     │
-└─────────────┘   Bearer token       └────────┬─────────┘
-                                               │
-                    ┌────────────┬─────────────┼─────────────┐
-                    ▼            ▼             ▼             ▼
-              ┌─────────┐  ┌───────────┐  ┌──────────┐  ┌──────────┐
-              │PostgreSQL│  │  Qdrant   │  │Google    │  │  Odoo    │
-              │+ pgvector│  │           │  │Sheets    │  │  API     │
-              └─────────┘  └───────────┘  └──────────┘  └──────────┘
+│  (SaaS v20) │   helpdesk.ticket    │  (port 8000)     │
+└─────────────┘                       └────────┬─────────┘
+       ▲                                       │
+       │            Odoo JSON-RPC              │
+       └───────────────────────────────────────┘
+              ▲                    ▲
+              │                    │
+       ┌──────┴──────┐      ┌──────┴──────┐
+       │ PostgreSQL  │      │   Ollama    │
+       │ + pgvector  │      │  (embeddings │
+       └─────────────┘      │   + LLM)    │
+                            └─────────────┘
 ```
+
+**Zero Data Egress**: All ML runs on your Ollama server (embeddings + LLM). No data leaves your network.
 
 ## Quick Start (Local)
 
@@ -61,8 +33,8 @@ AI-powered automation for Odoo Helpdesk tickets:
 # 1. Clone and enter
 cd odoo-helpdesk-agent
 
-# 2. Start infrastructure
-cd docker && docker compose up -d postgres qdrant
+# 2. Start infrastructure (PostgreSQL + pgvector)
+cd docker && docker compose up -d postgres
 
 # 3. Set up Python environment
 cd ..
@@ -70,198 +42,261 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# 4. Copy .env.example to .env and fill in your values
+# 4. Configure environment
 cp .env.example .env
-# Edit .env with:
-#   ODOO_URL, ODOO_DB, ODOO_API_KEY
-#   GOOGLE_SHEETS_URL
-#   Place Google Service Account key at secrets/google-sa-key.json
+# Edit .env with your credentials (see below)
 
-# 5. Run the API
+# 5. Ensure Ollama server has required model
+# On your Ollama server (192.168.46.240):
+#   ollama pull nomic-embed-text:latest    # for embeddings
+#   ollama pull llama3.1:latest            # for KB extraction
+
+# 6. Create tickets_raw.csv with your ticket export
+# (see CSV Format below)
+
+# 7. Extract KB from tickets (test with 10 first)
+python scripts/csv_to_kb.py --limit 10
+
+# 8. Review draft, then finalize
+cp kb_output/kb_draft_*.json kb_output/kb_final_*.json
+
+# 9. Import KB to database
+python scripts/import_kb.py kb_output/kb_final_*.json
+
+# 10. Start API server
 python run_app.py
 
-# 6. Test health
-curl http://localhost:8000/health
-
-# 7. Sync KB (after creating Google Sheet)
-curl -X POST http://localhost:8000/kb/sync
-
-# API docs not available (Starlette), use endpoints directly
+# 11. Test processing
+curl -X POST http://localhost:8000/tickets/9/process
 ```
 
-## Next Steps (To Complete)
+## Configuration (.env)
 
-### 1. Configure Odoo Credentials
-Edit `.env`:
 ```bash
+# --- Odoo (SaaS v20) ---
 ODOO_URL=https://your-company.odoo.com
 ODOO_DB=your-company
-# No username needed - Bearer token auth only
-ODOO_API_KEY=your_api_key_here  # API key for dedicated user
+ODOO_API_KEY=your_api_key_here
+
+# --- Polling ---
+POLLING_ENABLED=true
+POLLING_INTERVAL_SECONDS=60
+POLLING_BATCH_SIZE=50
+
+# --- Database ---
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
+
+# --- Vector Search ---
+VECTOR_BACKEND=pgvector
+QDRANT_URL=http://localhost:6333
+
+# --- Ollama (Remote) ---
+OLLAMA_HOST=http://192.168.46.240:11434
+OLLAMA_MODEL=llama3.1:latest
+EMBEDDING_MODEL=nomic-embed-text:latest
+
+# --- Google Sheets (Optional KB Source) ---
+GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit
+GOOGLE_SERVICE_ACCOUNT_KEY_PATH=./secrets/google-sa-key.json
+
+# --- Agent Behavior ---
+AGENT_LOG_PREFIX="[AI Agent] "
+DEFAULT_ASSIGNEE_TEAM=Customer Care
+DEFAULT_ASSIGNEE_USER=helpdesk@your-company.com
+SIMILARITY_THRESHOLD=0.30
+TOP_K_MATCHES=3
+
+# --- App ---
+APP_HOST=0.0.0.0
+APP_PORT=8000
+LOG_LEVEL=INFO
+ENVIRONMENT=local
 ```
 
-**Odoo Setup:**
-1. Create dedicated user: Settings → Users → New
-   - Name: "AI Helpdesk Agent"
-   - Access Rights: Helpdesk / User
-2. Generate API Key: As that user → Preferences → API Keys → Generate
-3. Copy API key to `.env`
+### Key Settings:
+- **OLLAMA_HOST**: Your remote Ollama server (default: http://192.168.46.240:11434)
+- **EMBEDDING_MODEL**: Must be pre-loaded on Ollama server (`nomic-embed-text:latest` recommended)
+- **OLLAMA_MODEL**: LLM for KB extraction (`llama3.1:latest` recommended)
+- **SIMILARITY_THRESHOLD**: Lower = more matches (0.25-0.35 for broader matching)
 
-### 2. Create Knowledge Base (Google Sheets)
-Create a Google Sheet with these columns:
+## CSV Format (tickets_raw.csv)
 
-| Column | Required | Description |
-|--------|----------|-------------|
-| `id` | Yes | Unique ID (e.g., `KB-001`) |
-| `title` | Yes | Short summary |
-| `problem` | Yes | Detailed symptoms |
-| `solution` | Yes | Resolution steps |
-| `category` | No | Routing category (matches `ROUTING_RULES`) |
-| `tags` | No | Comma-separated keywords |
-| `assigned_team` | No | Default team |
-| `assigned_user` | No | Default user |
-| `status` | No | `active`, `draft`, `archived` (default: `active`) |
+Required columns:
+```csv
+Ticket Number,Ticket Name,Customer,Assignee,Team,Description,Log Notes
+08199,"Reversal and Reposting...","PMG ASIA PACIFIC...",Fang Lu,"SAP S/4 Hana...","Description...\nLog Notes..."
+```
 
-**Important**: Share the sheet with your Google Service Account email (from `secrets/google-sa-key.json`).
+**Required columns**: `Ticket Number`, `Ticket Name`, `Description`, `Log Notes`, `Assignee`, `Team`
 
-### 3. Add Google Service Account Key
-1. Google Cloud Console → IAM → Service Accounts → Create Key (JSON)
-2. Save as `secrets/google-sa-key.json`
+## KB Extraction Pipeline
 
-### 4. Run KB Sync
 ```bash
-curl -X POST http://localhost:8000/kb/sync
-# Or: python -m jobs.kb_sync
+# 1. Test with 10 tickets
+python scripts/csv_to_kb.py --limit 10
+
+# 2. Review draft
+cat kb_output/kb_draft_*.json | jq .
+
+# 3. Resume if interrupted
+python scripts/csv_to_kb.py --resume --limit 100
+
+# 4. Full run
+python scripts/csv_to_kb.py
+
+# 5. Import to DB
+cp kb_output/kb_draft_*.json kb_output/kb_final_*.json
+python scripts/import_kb.py kb_output/kb_final_*.json
 ```
 
-### 5. Configure Routing Rules
-Edit `app/agent/router.py`:
-```python
-ROUTING_RULES = {
-    "account_access": {"team": "IT Support", "user": "it@company.com"},
-    "billing": {"team": "Finance", "user": "finance@company.com"},
-    "technical": {"team": "Engineering", "user": "eng@company.com"},
-    "default": {"team": "Helpdesk", "user": "helpdesk@company.com"},
-}
-```
-
-### 6. Test Full Pipeline
-```bash
-# Test Odoo connection
-curl http://localhost:8000/odoo/test
-
-# Test polling (fetches recent tickets)
-curl http://localhost:8000/odoo/poll-test
-
-# Manually process a ticket
-curl -X POST http://localhost:8000/tickets/123/process
-```
-
-### 7. Enable Drift Detection (Optional)
-```bash
-# Run drift check manually
-curl -X POST http://localhost:8000/drift/check
-
-# View suggestions
-curl http://localhost:8000/drift/suggestions
-```
-
-## Configuration
-
-All settings via `.env` (see `.env.example`):
-
-| Variable | Description |
-|----------|-------------|
-| `ODOO_URL` | Odoo SaaS URL (e.g., `https://mycompany.odoo.com`) |
-| `ODOO_DB` | Database name |
-| `ODOO_API_KEY` | API key from dedicated user preferences |
-| `DATABASE_URL` | PostgreSQL connection |
-| `VECTOR_BACKEND` | `qdrant` or `pgvector` |
-| `QDRANT_URL` | Qdrant endpoint (local: `http://localhost:6333`) |
-| `GOOGLE_SHEETS_URL` | Full Google Sheets URL |
-| `GOOGLE_SERVICE_ACCOUNT_KEY_PATH` | Path to service account JSON |
-| `SIMILARITY_THRESHOLD` | Minimum cosine similarity (default: 0.75) |
-| `TOP_K_MATCHES` | Max KB results (default: 3) |
-| `POLLING_ENABLED` | Enable/disable polling (default: true) |
-| `POLLING_INTERVAL_SECONDS` | Poll interval (default: 60) |
+### Features:
+- **Resume Support**: `--resume` skips already processed tickets
+- **Progress Tracking**: Saves progress after each ticket
+- **Deduplication**: Groups similar tickets by problem hash
+- **LLM Extraction**: Uses Ollama (llama3.1:latest) for structured KB
+- **Embeddings**: Uses Ollama (nomic-embed-text:latest) - zero data egress
 
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/health` | Health check (DB, Vector DB, Poller) |
-| `POST` | `/tickets/{id}/process` | Manual ticket processing |
-| `POST` | `/tickets/batch-process` | Process multiple tickets |
-| `POST` | `/kb/sync` | Trigger KB sync from Google Sheets |
-| `GET` | `/kb/search?q=...` | Search KB directly |
-| `POST` | `/drift/check` | Trigger drift check |
-| `GET` | `/drift/suggestions` | List drift suggestions |
-| `POST` | `/drift/suggestions/{id}/approve` | Approve suggestion |
-| `GET` | `/poller/status` | Poller statistics |
-| `GET` | `/odoo/test` | Test Odoo connection |
-| `GET` | `/odoo/poll-test` | Test polling fetch |
+| GET | `/health` | Health check (DB, Vector DB, Poller) |
+| POST | `/tickets/{id}/process` | Manually process a ticket |
+| POST | `/tickets/batch-process` | Process multiple tickets |
+| POST | `/kb/sync` | Sync KB from Google Sheets |
+| GET | `/kb/search?q=...` | Semantic search KB |
+| POST | `/drift/check` | Trigger drift detection |
+| GET | `/drift/suggestions` | Get pending drift suggestions |
+| GET | `/poller/status` | Poller statistics |
+| GET | `/odoo/test` | Test Odoo connection |
+| GET | `/odoo/poll-test` | Test polling fetch |
 
-## Running Jobs Manually
+## KB Search Test
 
 ```bash
-# Sync KB from Google Sheets
-python -m jobs.kb_sync
-
-# Check drift on closed tickets
-python -m jobs.drift_check
+curl "http://localhost:8000/kb/search?q=wbs+element&top_k=3&threshold=0.25"
 ```
 
-## Customization
+## Processing Pipeline
 
-### Embedding Model
-Change `EMBEDDING_MODEL` in `.env`:
-- `all-MiniLM-L6-v2` (384-dim, fast, default)
-- `BAAI/bge-small-en-v1.5` (384-dim, better quality)
-- `intfloat/multilingual-e5-small` (multilingual)
+```
+New Ticket Created
+       │
+       ▼
+Polling (60s) ──────► Fetch new/updated tickets
+       │
+       ▼
+Search KB ─────────► Semantic search (pgvector)
+       │
+       ▼
+Generate Log Note ──► HTML with solution, root cause, internal notes, customer draft
+       │
+       ▼
+Assign Team/User ───► Based on KB category or ticket tags
+       │
+       ▼
+Track in DB ────────► Idempotency via processed_tickets table
+```
 
-### Drift Detection
-Replace `llm_compare` in `app/agent/drift.py` with your LLM (OpenAI, Anthropic, local).
+## Assignment Routing
+
+Edit `app/agent/router.py`:
+
+```python
+ROUTING_RULES = {
+    "ap_invoice_reversal": {"team": "Finance/AP", "user": "ap@company.com"},
+    "rpa_automation": {"team": "RPA Team", "user": "rpa@company.com"},
+    "journal_upload_tax": {"team": "Finance/Journal", "user": "journal@company.com"},
+    "user_access_roles": {"team": "User Access", "user": "access@company.com"},
+    "tungsten_csv_integration": {"team": "Integration", "user": "integration@company.com"},
+    "default": {"team": "Customer Care", "user": "helpdesk@company.com"},
+}
+```
+
+## Drift Detection
+
+```bash
+# Manual trigger
+curl -X POST http://localhost:8000/drift/check
+
+# View suggestions
+curl http://localhost:8000/drift/suggestions
+
+# Approve suggestion
+curl -X POST http://localhost:8000/drift/suggestions/1/approve -d '{"reviewer": "john@company.com"}'
+```
+
+## Production Deployment (Huawei Cloud)
+
+```bash
+# Build deployment packages
+./scripts/deploy_huawei.sh
+
+# Creates in build_huawei/:
+# - api.zip          → FunctionGraph HTTP function
+# - kb_sync.zip      → FunctionGraph Timer (daily 2 AM)
+# - drift_check.zip  → FunctionGraph Timer (daily 3 AM)
+
+# Deploy to:
+# - FunctionGraph (API + scheduled jobs)
+# - RDS PostgreSQL + pgvector
+# - CCE (Qdrant) or pgvector-only mode
+```
+
+## Security
+
+| Layer | Implementation |
+|-------|----------------|
+| **Data Egress** | Zero - Ollama runs on your network |
+| **PII** | Stripped before embedding |
+| **Auth** | Odoo API key only (no username needed) |
+| **DB** | TLS + pgcrypto for sensitive cols |
+| **Audit** | All searches/imports logged |
 
 ## Project Structure
 
 ```
 odoo-helpdesk-agent/
-├── app/                    # Main Starlette application
-│   ├── main.py             # (Legacy FastAPI entry - not used)
-│   ├── starlette_app.py    # Actual entry point + routes
-│   ├── config.py           # Settings (no pydantic)
-│   ├── database.py         # SQLAlchemy + pgvector models
-│   ├── odoo_client.py      # Odoo /json/2 client (Bearer token)
-│   ├── pydantic_patch.py   # Compatibility patch
-│   ├── kb/                 # Knowledge base module
-│   │   ├── models.py       # KBEntry, KBMatch
-│   │   ├── embeddings.py   # Sentence-transformers
-│   │   ├── sheets_sync.py  # Google Sheets → Vector DB
-│   │   └── search.py       # Vector search (Qdrant/pgvector)
-│   ├── agent/              # Ticket processing
-│   │   ├── handler.py      # Pipeline + webhook handler
-│   │   ├── responder.py    # Log note generation
-│   │   ├── router.py       # Assignment routing
-│   │   ├── drift.py        # Drift detection
-│   │   └── poller.py       # Background polling loop
-│   └── schemas.py          # Response models
-├── jobs/                   # CLI jobs
-│   ├── kb_sync.py
-│   └── drift_check.py
-├── docker/                 # Docker configs
-│   ├── Dockerfile
-│   ├── Dockerfile.jobs
-│   ├── docker-compose.yml
-│   └── init-pgvector.sql
+├── app/
+│   ├── main.py              # Starlette app + routes
+│   ├── config.py            # Settings (no pydantic v2)
+│   ├── database.py          # SQLAlchemy + pgvector models
+│   ├── odoo_client.py       # JSON-RPC client (Bearer token)
+│   ├── starlette_app.py     # App factory
+│   ├── agent/
+│   │   ├── handler.py       # Ticket processing pipeline
+│   │   ├── responder.py     # HTML log note generation
+│   │   ├── router.py        # Assignment rules
+│   │   ├── drift.py         # Drift detection
+│   │   └── poller.py        # Background polling
+│   ├── kb/
+│   │   ├── models.py        # KBEntry, KBMatch
+│   │   ├── embeddings.py    # Ollama embeddings
+│   │   ├── search.py        # pgvector search
+│   │   └── sheets_sync.py   # Google Sheets sync
+│   ├── schemas.py           # Pydantic v1 models
+│   └── pydantic_patch.py    # Compatibility patch
 ├── scripts/
-│   ├── setup_native.sh     # Native Ubuntu setup
-│   ├── start_services.sh   # Start API + poller
-│   └── deploy_huawei.sh    # Huawei deployment helper
-├── run_app.py              # Main entry point
+│   ├── csv_to_kb.py         # CSV → KB extraction (--limit, --resume)
+│   └── import_kb.py         # JSON → pgvector import
+├── docker/
+│   ├── docker-compose.yml   # PostgreSQL + Qdrant
+│   └── init-pgvector.sql    # Schema + HNSW index
+├── run_app.py               # Entry point
+├── requirements.txt         # No ML deps (Ollama only)
 ├── .env.example
-├── requirements.txt
 └── README.md
 ```
+
+## Troubleshooting
+
+| Issue | Solution |
+|-------|----------|
+| `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running on remote |
+| `model not found` | `ollama pull nomic-embed-text:latest` on remote |
+| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.25) |
+| Ticket not assigned | Check `ROUTING_RULES` category mapping |
+| DB connection failed | Ensure PostgreSQL + pgvector running |
 
 ## License
 

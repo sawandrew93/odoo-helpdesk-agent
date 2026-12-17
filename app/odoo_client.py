@@ -132,8 +132,8 @@ class OdooClient:
         if not vals:
             return False
         self._call("helpdesk.ticket", "write",
-            domain=[["id", "=", ticket_id]],
-            values=vals
+            ids=[ticket_id],
+            vals=vals
         )
         return True
 

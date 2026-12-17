@@ -79,8 +79,10 @@ class Settings:
         self.google_service_account_key_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_PATH")
         self.google_service_account_key_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
 
-        # --- Embeddings ---
-        self.embedding_model = _get_env("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+        # --- Embeddings & LLM (Ollama) ---
+        self.ollama_host = _get_env("OLLAMA_HOST", "http://192.168.46.240:11434")
+        self.ollama_model = _get_env("OLLAMA_MODEL", "llama3.1:latest")
+        self.embedding_model = _get_env("EMBEDDING_MODEL", "nomic-embed-text:latest")
 
         # --- Agent Behavior ---
         self.agent_log_prefix = _get_env("AGENT_LOG_PREFIX", "[AI Agent] ")

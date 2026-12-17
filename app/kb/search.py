@@ -119,12 +119,13 @@ class PgVectorSearch(VectorSearch):
 
         query_vector = embed_text(query)
         # Use raw SQL for cosine similarity with pgvector
+        # Use CAST function instead of :: cast to avoid parameter binding issues
         sql = text("""
             SELECT id, title, problem, solution, category, tags, assigned_team, assigned_user, status,
-                   1 - (embedding <=> :query_vector) AS similarity
+                   1 - (embedding <=> CAST(:query_vector AS vector)) AS similarity
             FROM kb_entries
             WHERE status = 'active' AND embedding IS NOT NULL
-            ORDER BY embedding <=> :query_vector
+            ORDER BY embedding <=> CAST(:query_vector AS vector)
             LIMIT :top_k
         """)
         with self.session_maker() as session:

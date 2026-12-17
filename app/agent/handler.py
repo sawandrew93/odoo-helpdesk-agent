@@ -10,7 +10,7 @@ from app.database import ProcessedTicket, get_session
 from app.kb.models import KBMatch
 from app.kb.search import search_kb
 from app.odoo_client import OdooClient, OdooTicket
-from app.agent.responder import generate_log_note, generate_draft_note
+from app.agent.responder import generate_log_note, _generate_no_match_note as generate_draft_note
 from app.agent.router import route_ticket, resolve_assignee_ids
 
 logger = logging.getLogger(__name__)

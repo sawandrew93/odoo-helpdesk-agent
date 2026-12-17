@@ -1,5 +1,5 @@
 # app/agent/router.py
-# Ticket assignment routing (dummy config, replace with your rules later)
+# Ticket assignment routing - using actual Odoo teams and users
 from typing import Optional
 
 from app.config import settings
@@ -7,16 +7,18 @@ from app.kb.models import KBMatch
 from app.odoo_client import OdooClient
 
 
-# Dummy routing rules - REPLACE WITH YOUR ACTUAL MAPPING
+# Routing rules - using actual Odoo teams and users
+# Teams available: "Customer Care" (id: 1), "Technical Team" (id: 2)
+# Users available: Functional Consultant01 (sawandrew26@gmail.com), Technical Consultant01 (sawandrew93@gmail.com)
 ROUTING_RULES = {
-    "account_access": {"team": "IT Support", "user": "it@company.com"},
-    "password_reset": {"team": "IT Support", "user": "it@company.com"},
-    "billing": {"team": "Finance", "user": "finance@company.com"},
-    "invoice": {"team": "Finance", "user": "finance@company.com"},
-    "technical": {"team": "Engineering", "user": "eng@company.com"},
-    "bug": {"team": "Engineering", "user": "eng@company.com"},
-    "feature_request": {"team": "Product", "user": "product@company.com"},
-    "general": {"team": "Helpdesk", "user": "helpdesk@company.com"},
+    "account_access": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
+    "password_reset": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
+    "billing": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
+    "invoice": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
+    "technical": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
+    "bug": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
+    "feature_request": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
+    "general": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
     "default": {"team": settings.default_assignee_team, "user": settings.default_assignee_user},
 }
 
