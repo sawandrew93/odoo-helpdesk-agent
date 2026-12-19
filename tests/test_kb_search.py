@@ -1,25 +1,49 @@
 # tests/test_kb_search.py
+from unittest.mock import MagicMock, patch
+
 import pytest
+
 from app.kb.models import KBEntry, KBMatch
 from app.kb.embeddings import embed_text, cosine_similarity
 
 
-def test_embedding_generation():
+_FAKE_EMBEDDING = [0.1] * 384
+
+
+@patch("app.kb.embeddings.get_ollama_client")
+def test_embedding_generation(mock_get_client):
     text = "How to reset password"
+    mock_client = MagicMock()
+    mock_client.embeddings.return_value = {"embedding": _FAKE_EMBEDDING}
+    mock_get_client.return_value = mock_client
+
     embedding = embed_text(text)
     assert isinstance(embedding, list)
-    assert len(embedding) == 384  # all-MiniLM-L6-v2 dimension
+    assert len(embedding) == 384
     assert all(isinstance(x, float) for x in embedding)
 
 
-def test_cosine_similarity():
+@patch("app.kb.embeddings.get_ollama_client")
+def test_cosine_similarity(mock_get_client):
+    mock_client = MagicMock()
+    # Related texts are closer together than unrelated ones
+    emb_password_a = [0.9, 0.1] + [0.0] * 382
+    emb_password_b = [0.8, 0.2] + [0.0] * 382
+    emb_invoice = [0.0, 0.0] + [1.0] + [0.0] * 381
+    mock_client.embeddings.side_effect = [
+        {"embedding": emb_password_a},
+        {"embedding": emb_password_b},
+        {"embedding": emb_invoice},
+    ]
+    mock_get_client.return_value = mock_client
+
     a = embed_text("password reset email not received")
     b = embed_text("user cannot receive password reset email")
     c = embed_text("invoice payment failed")
-    
+
     sim_ab = cosine_similarity(a, b)
     sim_ac = cosine_similarity(a, c)
-    
+
     # Related texts should have higher similarity
     assert sim_ab > sim_ac
     assert 0 <= sim_ab <= 1

@@ -2,6 +2,7 @@
 # Generate HTML-formatted log note content based on KB matches
 from typing import List
 
+from app.config import settings
 from app.kb.models import KBMatch
 from app.odoo_client import OdooTicket
 
@@ -161,6 +162,26 @@ def generate_log_note(ticket: OdooTicket, matches: List[KBMatch]) -> str:
         f'Match: {score:.0%}</p>'
     )
     html_parts.append('</div>')
+
+    return settings.agent_log_prefix + "\n".join(html_parts)
+
+
+def generate_draft_note(ticket: OdooTicket) -> str:
+    """Generate a 'no match found' draft note for a ticket with no KB match."""
+    prefix = settings.agent_log_prefix
+    html_parts = [
+        '<div style="font-family: Arial, sans-serif; line-height: 1.6;">',
+        '<!-- AI_AGENT_NOTE -->',
+        f'<p><strong>{prefix}No similar ticket found in knowledge base for ticket {ticket.name}.</strong></p>',
+        '<hr>',
+        '<h4>Internal Notes</h4>',
+        f'<p><strong>Ticket:</strong> {_escape_html(ticket.name)}</p>',
+        '<p><strong>Status:</strong> No KB match found</p>',
+        '<p><strong>Suggested Action:</strong> Create new KB entry from resolution</p>',
+        '<hr>',
+        f'<p style="font-size: 12px;"><em>{prefix}Auto-generated. Please review and adapt as needed.</em></p>',
+        '</div>',
+    ]
 
     return "\n".join(html_parts)
 

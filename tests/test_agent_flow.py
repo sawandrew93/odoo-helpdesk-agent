@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.agent.responder import generate_log_note, generate_draft_note
 from app.agent.router import route_ticket, ROUTING_RULES
+from app.config import settings
 from app.kb.models import KBEntry, KBMatch
 from app.odoo_client import OdooTicket
 
@@ -91,8 +92,8 @@ def test_route_ticket_default():
     matches = []
     
     routing = route_ticket(ticket, matches)
-    assert routing["team"] == "Helpdesk"
-    assert routing["user"] == "helpdesk@company.com"
+    assert routing["team"] == settings.default_assignee_team
+    assert routing["user"] == settings.default_assignee_user
 
 
 def test_routing_rules_complete():
