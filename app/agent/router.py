@@ -7,7 +7,7 @@ from app.kb.models import KBMatch
 from app.odoo_client import OdooClient
 
 
-# Routing rules - using actual Odoo teams and users
+# Routing rules - fallback rules when KB entry has no assignee
 # Teams available: "Customer Care" (id: 1), "Technical Team" (id: 2)
 # Users available: Functional Consultant01 (sawandrew26@gmail.com), Technical Consultant01 (sawandrew93@gmail.com)
 ROUTING_RULES = {
@@ -28,23 +28,38 @@ def route_ticket(
     matches: list[KBMatch],
 ) -> dict:
     """
-    Determine assignee based on KB match category or ticket tags.
-    Returns dict with 'team' and/or 'user' keys.
+    Determine assignee based on KB match assignment or ticket tags.
+    Priority:
+    1. KB match entry's assigned_team/assigned_user (from KB entry)
+    2. KB match category → ROUTING_RULES
+    3. Ticket tags → ROUTING_RULES
+    4. Default from .env
+
+    Returns dict with 'team' and/or 'user' keys (names, resolved to Odoo IDs later).
     """
-    # 1. Try KB match category
+    # 1. Try KB match's assigned_team/assigned_user (from KB entry)
+    if matches:
+        entry = matches[0].entry
+        if entry.assigned_team or entry.assigned_user:
+            return {
+                "team": entry.assigned_team or settings.default_assignee_team,
+                "user": entry.assigned_user or settings.default_assignee_user,
+            }
+
+    # 2. Try KB match category → ROUTING_RULES
     if matches:
         category = matches[0].entry.category
         if category and category in ROUTING_RULES:
             return ROUTING_RULES[category]
 
-    # 2. Try ticket tags (Odoo helpdesk.tag)
+    # 3. Try ticket tags (Odoo helpdesk.tag)
     tags = ticket.get("tag_ids", [])
     tag_names = [tag[1].lower() for tag in tags if isinstance(tag, (list, tuple))]
     for tag in tag_names:
         if tag in ROUTING_RULES:
             return ROUTING_RULES[tag]
 
-    # 3. Default
+    # 4. Default
     return ROUTING_RULES["default"]
 
 

@@ -3,6 +3,7 @@
 import json
 import sys
 import os
+import re
 from datetime import datetime
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -48,6 +49,22 @@ ON CONFLICT (id) DO UPDATE SET
     updated_at = EXCLUDED.updated_at;
 """
 
+def normalize_timestamp(ts: str) -> str:
+    """Normalize ISO timestamp for PostgreSQL.
+    
+    Converts '2026-12-18T12:01:09.249399+00:00Z' (invalid) to 
+    '2026-12-18T12:01:09.249399+00:00' (valid).
+    Also handles '2026-12-18T12:01:09.249399Z' (valid as-is).
+    """
+    if not ts:
+        return ts
+    # Replace +00:00Z with +00:00 (PostgreSQL doesn't accept both)
+    ts = ts.replace("+00:00Z", "+00:00")
+    # Replace Z suffix with +00:00 for consistency
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    return ts
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python import_kb.py <kb_final.json>")
@@ -59,13 +76,27 @@ def main():
     session = Session()
     imported = 0
     for entry in entries:
+        # Normalize timestamps for PostgreSQL compatibility
+        entry["created_at"] = normalize_timestamp(entry.get("created_at", ""))
+        entry["updated_at"] = normalize_timestamp(entry.get("updated_at", ""))
+
+        # Ensure solution and root_cause are strings (not lists from LLM)
+        for field in ["solution", "root_cause", "title", "problem", "category"]:
+            val = entry.get(field, "")
+            if isinstance(val, list):
+                entry[field] = "\n".join(str(v) for v in val if v)
+            elif val is None:
+                entry[field] = ""
+            elif not isinstance(val, str):
+                entry[field] = str(val)
+
         # Convert tags list to PostgreSQL array format
         entry["tags"] = "{" + ",".join(f'"{t}"' for t in entry.get("tags", [])) + "}"
         entry["created_from_tickets"] = "{" + ",".join(f'"{t}"' for t in entry.get("created_from_tickets", [])) + "}"
-        
+
         session.execute(text(UPSERT_SQL), entry)
         imported += 1
-    
+
     session.commit()
     print(f"✅ Imported/Updated {imported} KB entries")
 

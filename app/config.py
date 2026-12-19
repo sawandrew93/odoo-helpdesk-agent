@@ -92,7 +92,7 @@ class Settings:
         self.default_assignee_user = _get_env("DEFAULT_ASSIGNEE_USER", "helpdesk@company.com")
         self.drift_check_hours = _get_env_int("DRIFT_CHECK_HOURS", 24)
         self.top_k_matches = _get_env_int("TOP_K_MATCHES", 3)
-        self.similarity_threshold = _get_env_float("SIMILARITY_THRESHOLD", 0.75)
+        self.similarity_threshold = _get_env_float("SIMILARITY_THRESHOLD", 0.40)
 
         # --- Huawei Cloud ---
         self.huawei_project_id = os.getenv("HUAWEI_PROJECT_ID")

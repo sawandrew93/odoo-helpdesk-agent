@@ -1,163 +1,224 @@
 #!/usr/bin/env python3
 """
-tickets_raw.csv → kb_draft.json → PostgreSQL pgvector
-Production-ready: local LLM (Ollama), audit trail, validation, idempotent import
-Zero data egress - all processing local
-Supports: --limit N, --resume, progress tracking
+CSV → KB extraction using Ollama LLM (quality-focused, not speed-focused).
+Reads raw tickets CSV, uses Ollama LLM to extract structured KB fields,
+generates 768-dim embeddings via Ollama, saves JSON for import.
+
+Features:
+- Single LLM call per ticket extracting ALL fields (title, problem, solution, root_cause, category, tags, etc.)
+- Proper retry logic with timeout
+- Progress tracking with resume support
+- Deduplication by problem hash
+- Audit log for failed/skipped entries
+
+Usage:
+    python scripts/csv_to_kb.py --input tickets_raw.csv --limit 5
+    python scripts/csv_to_kb.py --input tickets_raw.csv --limit 5 --resume
+    python scripts/csv_to_kb.py --input tickets_raw.csv --reset
 """
+
 import argparse
-import pandas as pd
-import json
+import csv
 import hashlib
+import json
 import os
 import re
-from datetime import datetime
+import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+
 from dotenv import load_dotenv
-from tqdm import tqdm
-from sentence_transformers import SentenceTransformer
+import httpx
+import ollama
 
-# ── Config ──────────────────────────────────────────────
 load_dotenv()
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:latest")
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://192.168.46.240:11434")
-EMBED_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 
-CSV_PATH = Path("tickets_raw.csv")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:latest")
+EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text:latest")
+
 OUTPUT_DIR = Path("kb_output")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 # Progress tracking files
 PROGRESS_FILE = OUTPUT_DIR / "progress.json"
-DRAFT_FILE = OUTPUT_DIR / f"kb_draft_{datetime.now():%Y%m%d_%H%M%S}.json"
-FINAL_FILE = OUTPUT_DIR / f"kb_final_{datetime.now():%Y%m%d_%H%M%S}.json"
-AUDIT_LOG = OUTPUT_DIR / f"audit_{datetime.now():%Y%m%d_%H%M%S}.log"
 
-# ── LLM Client (Ollama) ─────────────────────────
-import ollama
 
-def extract_kb_entry(ticket_row: dict) -> dict:
-    """Call remote Ollama to extract structured KB from ticket."""
-    
-    prompt = f"""Extract structured KB from this support ticket. Return ONLY valid JSON.
+def clean_text(text: str) -> str:
+    """Clean ticket text for LLM processing."""
+    if not text:
+        return ""
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"\r\n|\r|\n", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
-Ticket: {ticket_row.get('Ticket Number', '')}
-Subject: {ticket_row.get('Ticket Name', '')}
-Customer: {ticket_row.get('Customer', '')}
-Assignee: {ticket_row.get('Assignee', '')}
-Team: {ticket_row.get('Team', '')}
-Description: {ticket_row.get('Description', '')}
-Log Notes: {ticket_row.get('Log Notes', '')}
 
-Return EXACTLY this JSON structure (no markdown, no extra text):
+def extract_kb_entry(row: dict, max_retries: int = 3, retry_delay: int = 10):
+    """
+    Call Ollama LLM to extract ALL structured KB fields from a raw ticket row.
+    Returns the KB entry dict on success, or None if ticket has no content.
+    Raises the last exception if all retries fail for a ticket WITH content.
+    """
+    description = clean_text(str(row.get("Description", "")))
+    log_notes = clean_text(str(row.get("Log Notes", "")))
+    ticket_name = clean_text(str(row.get("Ticket Name", "")))
+
+    if not description and not log_notes and not ticket_name:
+        return None  # Graceful skip - empty content is not a failure
+
+    prompt = f"""You are an expert support knowledge base author. Extract structured KB from this support ticket. Return ONLY valid JSON, no markdown, no extra text.
+
+Ticket Number: {row.get('Ticket Number', '')}
+Subject: {ticket_name[:3000]}
+Customer: {row.get('Customer', '')}
+Assignee: {row.get('Assignee', '')}
+Team: {row.get('Team', '')}
+Description: {description[:3000]}
+Log Notes: {log_notes[:5000]}
+
+Extract these fields:
+
+1. title: Concise problem summary (max 80 chars)
+2. problem: Clean problem description - symptoms only, no greetings/auto-replies/signatures
+3. solution: Numbered actionable steps that FIXED the issue. Look at the LAST consultant reply in Log Notes for the actual resolution.
+4. root_cause: Technical/business reason why the issue happened. Look for phrases like "root cause", "due to", "because of", "caused by" in consultant replies.
+5. category: snake_case (e.g., ap_invoice_reversal, rpa_automation, sap_access_issues, journal_upload_error)
+6. tags: Relevant keywords from the ticket (max 5)
+7. assigned_team: Team name from ticket
+8. assigned_user: Assignee email or name from ticket
+9. risk_level: Low/Medium/High
+10. confidence_score: 0.0-1.0 (how confident you are in this extraction)
+
+CRITICAL RULES:
+- Read Log Notes conversation carefully. The solution and root cause are often in consultant replies, not customer description.
+- Solution = what actually FIXED it (numbered steps), not what was tried.
+- Root cause = the underlying business/technical reason.
+- Remove auto-replies, greetings, signatures, surveys, smileys.
+- ALWAYS provide solution and root_cause - never leave empty. If unsure, provide your best reasonable assessment.
+- Write solution in customer-friendly language. Never include internal team names like "PMG IN Team", "AP Team", etc. Use generic language like "Support Team", "IT Team", or describe the action without naming internal teams.
+- Return EXACTLY this JSON structure:
 {{
-  "title": "Concise problem summary (max 80 chars)",
-  "problem": "Cleaned problem - symptoms only, no greetings/auto-replies/signatures",
-  "solution": "Numbered actionable steps - what FIXED it",
-  "root_cause": "Technical/business reason it happened",
-  "category": "snake_case (e.g., ap_invoice_reversal, rpa_automation)",
-  "tags": ["tag1", "tag2"],
-  "assigned_team": "Team name from ticket",
-  "assigned_user": "Assignee email from ticket",
-  "security_classification": "Internal / Internal-Finance / Restricted",
-  "compliance_notes": "SOX/GDPR/retention if applicable",
-  "prerequisites": "Auth/access needed to execute solution",
-  "risk_level": "Low/Medium/High",
-  "confidence_score": 0.0-1.0
+  "title": "...",
+  "problem": "...",
+  "solution": "...",
+  "root_cause": "...",
+  "category": "...",
+  "tags": ["...", "..."],
+  "assigned_team": "...",
+  "assigned_user": "...",
+  "risk_level": "...",
+  "confidence_score": 0.0
 }}
 
-Rules:
-- Remove auto-replies, greetings, signatures, surveys, smileys
-- Solution = what FIXED it, not what was tried
-- Category = consistent snake_case across KB
-- If unsure, confidence_score < 0.7
-"""
+Return ONLY the JSON object, nothing else."""
 
-    client = ollama.Client(host=OLLAMA_HOST)
-    response = client.chat(
-        model=OLLAMA_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        options={"temperature": 0.1, "num_predict": 1024}
-    )
-    
-    content = response["message"]["content"].strip()
-    if "```json" in content:
-        content = content.split("```json")[1].split("```")[0]
-    elif "```" in content:
-        content = content.split("```")[1].split("```")[0]
-    
-    return json.loads(content)
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(120.0))
 
-# ── Embedding (LOCAL) ───────────────────────────────────
-embed_model = SentenceTransformer(EMBED_MODEL_NAME)
+    last_exception = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.chat(
+                model=OLLAMA_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                options={"temperature": 0.1, "num_predict": 2048},
+            )
+
+            content = response["message"]["content"].strip()
+
+            if not content:
+                raise ValueError(f"Ollama returned empty response (attempt {attempt}/{max_retries})")
+
+            # Strip markdown code fences if present
+            if "```json" in content:
+                content = content.split("```json")[1].split("```")[0]
+            elif "```" in content:
+                content = content.split("```")[1].split("```")[0]
+
+            content = content.strip()
+            if not content:
+                raise ValueError(f"Ollama returned empty response after stripping markdown (attempt {attempt}/{max_retries})")
+
+            kb_data = json.loads(content)
+
+            # Validate required fields exist
+            required_fields = ["title", "problem", "solution", "root_cause", "category", "tags", "assigned_team", "assigned_user", "risk_level", "confidence_score"]
+            for field in required_fields:
+                if field not in kb_data:
+                    kb_data[field] = "" if field != "tags" and field != "confidence_score" else ([] if field == "tags" else 0.5)
+
+            # Ensure tags is a list
+            if not isinstance(kb_data.get("tags"), list):
+                kb_data["tags"] = []
+
+            return kb_data
+
+        except (json.JSONDecodeError, ValueError, KeyError, IndexError) as e:
+            last_exception = e
+            print(f"      ⚠️  Attempt {attempt}/{max_retries} failed: {e}")
+            if attempt < max_retries:
+                print(f"      ⏳ Retrying in {retry_delay}s...")
+                time.sleep(retry_delay)
+        except Exception as e:
+            last_exception = e
+            print(f"      ❌ Non-retryable error: {e}")
+            break
+
+    raise last_exception or ValueError(f"All {max_retries} attempts failed")
+
 
 def get_embedding(text: str) -> list:
-    return embed_model.encode(text, normalize_embeddings=True).tolist()
+    """Generate 768-dim embedding via Ollama."""
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(60.0))
+    response = client.embeddings(model=EMBED_MODEL, prompt=text)
+    return response["embedding"]
 
-# ── Text Cleaning ───────────────────────────────────────
-AUTO_REPLY_PATTERNS = [
-    r"Dear Sir/Madam.*?support Ticket No\.",
-    r"We have received your support request.*?Regards,Support Team",
-    r"How would you rate our customer service\?.*?smileys",
-    r"Dear Sir/Madam,Your ticket.*?has been closed\.",
-    r"We appreciate your feedback.*?continuously\.",
-]
 
-def clean_log_notes(raw: str) -> str:
-    """Remove auto-replies, signatures, surveys from log notes."""
-    if pd.isna(raw):
-        return ""
-    cleaned = str(raw)
-    for pattern in AUTO_REPLY_PATTERNS:
-        cleaned = re.sub(pattern, "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
-
-def extract_solution(log_notes: str) -> str:
-    """Extract the actual solution from conversation."""
-    lines = log_notes.split("\n")
-    solution_lines = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line or line.startswith("Dear") or "smiley" in line.lower():
-            continue
-        if any(kw in line.lower() for kw in ["solution", "root cause", "fixed", "resolved", "added", "updated", "unlocked", "check"]):
-            solution_lines.insert(0, line)
-    return "\n".join(solution_lines[:10]) if solution_lines else ""
-
-# ── Deduplication ───────────────────────────────────────
 def compute_problem_hash(problem: str) -> str:
     """Hash normalized problem for deduplication."""
     normalized = re.sub(r"[^a-z0-9]", "", problem.lower())
     return hashlib.md5(normalized.encode()).hexdigest()[:12]
 
-# ── Progress Tracking ───────────────────────────────────
+
 def load_progress() -> dict:
     """Load progress from previous run."""
     if PROGRESS_FILE.exists():
         with open(PROGRESS_FILE) as f:
             return json.load(f)
-    return {"processed_tickets": [], "kb_entries": [], "audit_entries": [], "last_updated": None}
+    return {
+        "processed_tickets": [],
+        "kb_entries": [],
+        "audit_entries": [],
+        "last_updated": None,
+    }
+
 
 def save_progress(progress: dict):
-    """Save progress incrementally."""
-    progress["last_updated"] = datetime.utcnow().isoformat() + "Z"
+    """Save progress incrementally after each ticket."""
+    progress["last_updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     with open(PROGRESS_FILE, "w") as f:
         json.dump(progress, f, indent=2)
 
-# ── Main Pipeline ───────────────────────────────────────
+
 def main():
-    parser = argparse.ArgumentParser(description="Extract KB from tickets CSV")
-    parser.add_argument("--limit", type=int, help="Process only first N unique tickets")
+    parser = argparse.ArgumentParser(description="Extract KB from tickets CSV (Ollama LLM, quality-focused)")
+    parser.add_argument("--input", type=str, required=True, help="Input CSV file path")
+    parser.add_argument("--limit", type=int, default=10, help="Process only first N unique tickets")
+    parser.add_argument("--output", type=str, default=None, help="Output JSON file path")
     parser.add_argument("--resume", action="store_true", help="Resume from previous progress")
     parser.add_argument("--reset", action="store_true", help="Clear progress and start fresh")
     args = parser.parse_args()
+
+    input_path = Path(args.input)
+    if not input_path.exists():
+        print(f"❌ Input file not found: {input_path}")
+        sys.exit(1)
 
     if args.reset and PROGRESS_FILE.exists():
         PROGRESS_FILE.unlink()
         print("🔄 Progress reset")
 
-    # Load or initialize progress
     if args.resume and PROGRESS_FILE.exists():
         progress = load_progress()
         print(f"🔄 Resuming from previous run ({len(progress['processed_tickets'])} tickets already processed)")
@@ -168,117 +229,125 @@ def main():
     kb_entries = progress["kb_entries"]
     audit_entries = progress["audit_entries"]
 
-    print(f"📖 Reading {CSV_PATH}...")
-    df = pd.read_csv(CSV_PATH)
-    print(f"   {len(df)} raw tickets")
-    
-    # Clean log notes
-    df["Log Notes Clean"] = df["Log Notes"].apply(clean_log_notes)
-    df["Extracted Solution"] = df["Log Notes Clean"].apply(extract_solution)
-    
-    # Deduplicate by problem similarity
-    df["problem_text"] = df["Description"].fillna("") + " " + df["Ticket Name"].fillna("")
-    df["problem_hash"] = df["problem_text"].apply(compute_problem_hash)
-    
-    # Keep first occurrence of each problem hash
-    df_unique = df.drop_duplicates(subset=["problem_hash"], keep="first")
-    print(f"   After dedupe: {len(df_unique)} unique problems")
+    print(f"📖 Reading {input_path}...")
+    with open(input_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    print(f"   {len(rows)} raw tickets")
 
-    # Apply limit if specified
+    # Deduplicate by problem hash (title + description)
+    seen_hashes = set()
+    unique_rows = []
+    for row in rows:
+        problem_text = f"{row.get('Ticket Name', '')} {row.get('Description', '')}"
+        h = compute_problem_hash(problem_text)
+        if h not in seen_hashes:
+            seen_hashes.add(h)
+            unique_rows.append(row)
+    print(f"   After dedupe: {len(unique_rows)} unique problems")
+
+    # Limit
     if args.limit:
-        df_unique = df_unique.head(args.limit)
+        unique_rows = unique_rows[: args.limit]
         print(f"   Limited to first {args.limit} tickets")
 
-    # Skip already processed tickets
+    # Skip already processed tickets (resume)
     if args.resume:
-        initial_count = len(df_unique)
-        df_unique = df_unique[~df_unique["Ticket Number"].astype(str).isin(processed_set)]
-        skipped = initial_count - len(df_unique)
+        initial_count = len(unique_rows)
+        unique_rows = [r for r in unique_rows if str(r.get("Ticket Number", "")).strip() not in processed_set]
+        skipped = initial_count - len(unique_rows)
         if skipped > 0:
             print(f"   ⏭️  Skipping {skipped} already processed tickets")
 
     # Process each ticket
-    for _, row in tqdm(df_unique.iterrows(), total=len(df_unique), desc="Extracting KB"):
+    run_extracted = 0
+    run_failed = 0
+    run_skipped = 0
+
+    for i, row in enumerate(unique_rows, 1):
         ticket_num = str(row.get("Ticket Number", "")).strip()
         if not ticket_num:
             continue
 
-        # Skip if already processed (resume)
         if ticket_num in processed_set:
             continue
 
-        try:
-            # Build context for LLM
-            context = {
-                "Ticket Number": ticket_num,
-                "Ticket Name": str(row.get("Ticket Name", "")),
-                "Customer": str(row.get("Customer", "")),
-                "Assignee": str(row.get("Assignee", "")),
-                "Team": str(row.get("Team", "")),
-                "Description": str(row.get("Description", ""))[:3000],
-                "Log Notes": str(row.get("Log Notes Clean", ""))[:5000],
-            }
+        print(f"   [{i}/{len(unique_rows)}] Processing ticket {ticket_num}...")
 
-            # LLM Extraction
-            kb_data = extract_kb_entry(context)
+        try:
+            kb_data = extract_kb_entry(row)
+
+            if kb_data is None:
+                print(f"      ⏭️  Skipped {ticket_num}: no content to extract")
+                run_skipped += 1
+                audit_entries.append({
+                    "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "ticket_number": ticket_num,
+                    "status": "skipped",
+                    "reason": "empty_content",
+                })
+                progress["audit_entries"] = audit_entries
+                save_progress(progress)
+                continue
 
             # Build full text for embedding
-            full_text = f"{kb_data['title']}\n{kb_data['problem']}\n{kb_data['solution']}\n{' '.join(kb_data.get('tags', []))}"
+            full_text = f"{kb_data.get('title', '')} {kb_data.get('problem', '')} {kb_data.get('solution', '')} {kb_data.get('root_cause', '')}"
             embedding = get_embedding(full_text)
 
-            # Generate KB ID
-            kb_id = f"KB-{ticket_num}"
-
+            kb_id = f"ticket-{ticket_num}"
             entry = {
                 "id": kb_id,
                 "source_ticket_id": ticket_num,
                 "source_ticket_url": f"https://your-odoo.com/web#id={ticket_num}&model=helpdesk.ticket",
-                "title": kb_data["title"],
-                "problem": kb_data["problem"],
-                "solution": kb_data["solution"],
-                "root_cause": kb_data.get("root_cause", ""),
-                "category": kb_data["category"],
+                "title": kb_data.get("title", "")[:200],
+                "problem": kb_data.get("problem", "")[:2000],
+                "solution": kb_data.get("solution", "")[:5000],
+                "root_cause": kb_data.get("root_cause", "")[:2000],
+                "category": kb_data.get("category", ""),
                 "tags": kb_data.get("tags", []),
                 "assigned_team": kb_data.get("assigned_team", ""),
                 "assigned_user": kb_data.get("assigned_user", ""),
                 "status": "active",
-                "security_classification": kb_data.get("security_classification", "Internal"),
+                "security_classification": "Internal",
                 "compliance_notes": kb_data.get("compliance_notes", ""),
                 "prerequisites": kb_data.get("prerequisites", ""),
                 "risk_level": kb_data.get("risk_level", "Medium"),
                 "confidence_score": kb_data.get("confidence_score", 0.8),
                 "created_from_tickets": [ticket_num],
                 "embedding": embedding,
-                "created_at": datetime.utcnow().isoformat() + "Z",
-                "updated_at": datetime.utcnow().isoformat() + "Z",
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             }
-
             kb_entries.append(entry)
             processed_set.add(ticket_num)
             progress["processed_tickets"] = list(processed_set)
             progress["kb_entries"] = kb_entries
 
-            # Audit log
             audit_entries.append({
-                "timestamp": datetime.utcnow().isoformat() + "Z",
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "ticket_number": ticket_num,
                 "kb_id": kb_id,
                 "confidence": kb_data.get("confidence_score", 0.8),
-                "category": kb_data["category"],
-                "status": "extracted"
+                "category": kb_data.get("category", ""),
+                "status": "extracted",
             })
             progress["audit_entries"] = audit_entries
 
-            # Save progress after each ticket (resume capability)
             save_progress(progress)
 
+            sol = "✅" if kb_data.get("solution") else "❌"
+            root = "✅" if kb_data.get("root_cause") else "❌"
+            print(f"      ✅ Extracted: {kb_data.get('title', '')[:60]} | sol:{sol} root:{root} | cat={kb_data.get('category', 'N/A')} | conf={kb_data.get('confidence_score', 0.8)}")
+            run_extracted += 1
+
         except Exception as e:
-            print(f"   ❌ Failed {ticket_num}: {e}")
+            print(f"      ❌ Failed {ticket_num}: {e}")
+            run_failed += 1
             audit_entries.append({
-                "timestamp": datetime.utcnow().isoformat() + "Z",
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "ticket_number": ticket_num,
                 "status": "failed",
-                "error": str(e)
+                "error": str(e),
             })
             progress["audit_entries"] = audit_entries
             save_progress(progress)
@@ -288,20 +357,26 @@ def main():
     progress["audit_entries"] = audit_entries
     save_progress(progress)
 
-    # Save draft for review
-    with open(DRAFT_FILE, "w") as f:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    output_path = Path(args.output) if args.output else OUTPUT_DIR / f"kb_draft_{timestamp}.json"
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump(kb_entries, f, indent=2, ensure_ascii=False)
-    print(f"\n✅ Draft saved: {DRAFT_FILE}")
-    print(f"   Review {len(kb_entries)} entries, edit as needed")
-    print(f"   Then: cp {DRAFT_FILE} {FINAL_FILE}")
-    print(f"   Then: python scripts/import_kb.py {FINAL_FILE}")
 
-    # Audit log
-    with open(AUDIT_LOG, "w") as f:
+    audit_log = OUTPUT_DIR / f"audit_{timestamp}.log"
+    with open(audit_log, "w") as f:
         for a in audit_entries:
             f.write(json.dumps(a) + "\n")
 
-    print(f"\n📊 Summary: {len(kb_entries)} entries extracted, {len([a for a in audit_entries if a['status'] == 'failed'])} failed")
+    lifetime_extracted = len(progress["kb_entries"])
+    lifetime_failed = len([a for a in progress["audit_entries"] if a["status"] == "failed"])
+    lifetime_skipped = len([a for a in progress["audit_entries"] if a["status"] == "skipped"])
+
+    print(f"\n✅ Draft saved: {output_path}")
+    print(f"   This run: {run_extracted} extracted, {run_failed} failed, {run_skipped} skipped")
+    print(f"   Lifetime: {lifetime_extracted} extracted, {lifetime_failed} failed, {lifetime_skipped} skipped")
+    print(f"   Audit log: {audit_log}")
+    print(f"\n   Next step: python scripts/import_kb.py {output_path}")
+
 
 if __name__ == "__main__":
     main()

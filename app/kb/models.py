@@ -62,7 +62,7 @@ class KBEntry:
     def from_sheets_row(cls, row: dict, row_id: int) -> "KBEntry":
         """Create from Google Sheets row (dict with column headers as keys)."""
         return cls(
-            id=row.get("id", f"KB-{row_id}"),
+            id=row.get("id", f"ticket-{row_id}"),
             title=row.get("title", ""),
             problem=row.get("problem", ""),
             solution=row.get("solution", ""),

@@ -75,7 +75,7 @@ async def health_check(request: Request):
     vector_ok = False
     try:
         with session_maker() as session:
-            session.execute("SELECT 1")
+            session.execute(text("SELECT 1"))
         db_ok = True
     except Exception:
         pass

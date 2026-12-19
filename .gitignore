@@ -1,55 +1,12 @@
-#Fetched data
-*.csv
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
+# KB Output (generated files)
+kb_output/
 
-# Virtual environments
-.venv/
-venv/
-env/
-ENV/
+# Raw ticket data (don't track customer data)
+tickets_raw.csv
+tickets_team_SAP_S_4_Hana_Public_Cloud_-_SG.csv
 
-# Environment files
-.env
-.env.local
-.env.*.local
+# Test files at root (should be in tests/)
+test_*.py
 
-# Secrets
-secrets/
-*.key
-*.pem
-google-sa-key.json
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Testing
-.coverage
-htmlcov/
-.pytest_cache/
-.tox/
-
-# Build
-build/
-dist/
-*.egg-info/
-build_huawei/
-
-# Docker
-.docker/
-
-# Logs
-*.log
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Database
-*.db
-*.sqlite
+# Duplicate/old scripts
+scripts/csv_to_kb_simple.py
