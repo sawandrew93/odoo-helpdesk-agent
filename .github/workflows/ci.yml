@@ -10,18 +10,33 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      
+      - uses: actions/checkout@v4
+
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      
+          cache: 'pip'
+
       - name: Install dependencies
-        run: pip install -r requirements.txt
-      
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Configure environment for tests
+        run: |
+          # Tests mock the Odoo client, so placeholder values are sufficient.
+          # Real secrets must never be committed; set them via GitHub Secrets
+          # if you need integration tests against a live Odoo instance.
+          cp .env.example .env
+          sed -i 's|ODOO_URL=https://your-company.odoo.com|ODOO_URL=https://ci-example.odoo.com|' .env
+          sed -i 's|ODOO_DB=your-company|ODOO_DB=ci_test|' .env
+          sed -i 's|ODOO_API_KEY=your_api_key_here|ODOO_API_KEY=ci_test_key|' .env
+          sed -i 's|DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent|DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/ci_test|' .env
+          sed -i 's|GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit|GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/ci_test_sheet_id/edit|' .env
+
       - name: Run tests
         run: pytest tests/
-      
+
       - name: Build Docker image
         run: docker build -t yourusername/odoo-helpdesk-agent:latest .

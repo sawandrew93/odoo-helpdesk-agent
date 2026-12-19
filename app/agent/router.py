@@ -13,11 +13,11 @@ from app.odoo_client import OdooClient
 ROUTING_RULES = {
     "account_access": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
     "password_reset": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
-    "billing": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
-    "invoice": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
-    "technical": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
-    "bug": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
-    "feature_request": {"team": "Technical Team", "user": "sawandrew93@gmail.com"},
+    "billing": {"team": "Finance", "user": "finance@company.com"},
+    "invoice": {"team": "Finance", "user": "finance@company.com"},
+    "technical": {"team": "Engineering", "user": "eng@company.com"},
+    "bug": {"team": "Engineering", "user": "eng@company.com"},
+    "feature_request": {"team": "Engineering", "user": "eng@company.com"},
     "general": {"team": "Customer Care", "user": "sawandrew26@gmail.com"},
     "default": {"team": settings.default_assignee_team, "user": settings.default_assignee_user},
 }
