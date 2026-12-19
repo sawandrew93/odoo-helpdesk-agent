@@ -10,3 +10,4 @@ test_*.py
 
 # Duplicate/old scripts
 scripts/csv_to_kb_simple.py
+secrets/
