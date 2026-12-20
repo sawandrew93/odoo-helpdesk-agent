@@ -1,7 +1,8 @@
 services:
   ollama:
-    image: ollama/ollama
+    image: ollama/ollama:latest
     container_name: ollama
+    restart: unless-stopped
     ports:
       - "11434:11434"
     volumes:
@@ -14,7 +15,7 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - ../../.env
+      - ../.env
     environment:
       - OLLAMA_HOST=http://ollama:11434
     volumes:
@@ -24,3 +25,5 @@ services:
 
 volumes:
   ollama_data:
+    external: true
+    name: docker_ollama_data
