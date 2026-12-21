@@ -1,0 +1,13 @@
+services:
+  app:
+    image: sawandrew/odoo-helpdesk-agent:latest
+    container_name: odoo-helpdesk-agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../.env
+    environment:
+      - OLLAMA_HOST=http://192.168.46.240:11434
+    volumes:
+      - ./kb_output:/app/kb_output:rw
