@@ -16,7 +16,10 @@ logger = logging.getLogger(__name__)
 def get_ollama_client() -> ollama.Client:
     """Get cached Ollama client."""
     logger.info(f"Connecting to Ollama at {settings.ollama_host}")
-    client = ollama.Client(host=settings.ollama_host)
+    headers = {}
+    if settings.ollama_api_key:
+        headers["Authorization"] = f"Bearer {settings.ollama_api_key}"
+    client = ollama.Client(host=settings.ollama_host, headers=headers or None)
     # Verify connection
     client.list()
     return client

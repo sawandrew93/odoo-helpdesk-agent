@@ -82,7 +82,8 @@ class Settings:
         self.google_service_account_key_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
 
         # --- Embeddings & LLM (Ollama) ---
-        self.ollama_host = _get_env("OLLAMA_HOST", "http://192.168.46.240:11434")
+        self.ollama_host = _get_env("OLLAMA_HOST", "http://localhost:11434")
+        self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
         self.ollama_model = _get_env("OLLAMA_MODEL", "llama3.1:latest")
         self.embedding_model = _get_env("EMBEDDING_MODEL", "nomic-embed-text:latest")
 

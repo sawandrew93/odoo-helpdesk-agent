@@ -37,9 +37,17 @@ load_dotenv()
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:latest")
 EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text:latest")
+OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY")
 
 OUTPUT_DIR = Path("kb_output")
 OUTPUT_DIR.mkdir(exist_ok=True)
+
+
+def _ollama_headers() -> dict:
+    """Build authorization headers for Ollama if API key is configured."""
+    if OLLAMA_API_KEY:
+        return {"Authorization": f"Bearer {OLLAMA_API_KEY}"}
+    return {}
 
 # Progress tracking files
 PROGRESS_FILE = OUTPUT_DIR / "progress.json"
@@ -114,7 +122,7 @@ CRITICAL RULES:
 
 Return ONLY the JSON object, nothing else."""
 
-    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(600.0))
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(600.0), headers=_ollama_headers())
 
     last_exception = None
     for attempt in range(1, max_retries + 1):
@@ -173,7 +181,7 @@ Return ONLY the JSON object, nothing else."""
 
 def get_embedding(text: str) -> list:
     """Generate 768-dim embedding via Ollama."""
-    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(120.0))
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(120.0), headers=_ollama_headers())
     response = client.embeddings(model=EMBED_MODEL, prompt=text)
     return response["embedding"]
 

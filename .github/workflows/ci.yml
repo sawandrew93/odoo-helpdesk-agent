@@ -32,6 +32,7 @@ jobs:
           sed -i 's|ODOO_URL=https://your-company.odoo.com|ODOO_URL=https://ci-example.odoo.com|' .env
           sed -i 's|ODOO_DB=your-company|ODOO_DB=ci_test|' .env
           sed -i 's|ODOO_API_KEY=your_api_key_here|ODOO_API_KEY=ci_test_key|' .env
+          sed -i 's|OLLAMA_API_KEY=your_ollama_api_key_here|OLLAMA_API_KEY=ci_test_key|' .env
           sed -i 's|DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent|DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/ci_test|' .env
           sed -i 's|GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit|GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/ci_test_sheet_id/edit|' .env
 
