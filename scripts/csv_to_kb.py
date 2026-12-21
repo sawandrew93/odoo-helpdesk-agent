@@ -114,7 +114,7 @@ CRITICAL RULES:
 
 Return ONLY the JSON object, nothing else."""
 
-    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(120.0))
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(600.0))
 
     last_exception = None
     for attempt in range(1, max_retries + 1):
@@ -135,6 +135,9 @@ Return ONLY the JSON object, nothing else."""
                 content = content.split("```json")[1].split("```")[0]
             elif "```" in content:
                 content = content.split("```")[1].split("```")[0]
+
+            # Strip <thinking>...</thinking> blocks (qwen models emit reasoning here)
+            content = re.sub(r"<thinking>.*?</thinking>", "", content, flags=re.DOTALL)
 
             content = content.strip()
             if not content:
@@ -170,7 +173,7 @@ Return ONLY the JSON object, nothing else."""
 
 def get_embedding(text: str) -> list:
     """Generate 768-dim embedding via Ollama."""
-    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(60.0))
+    client = ollama.Client(host=OLLAMA_HOST, timeout=httpx.Timeout(120.0))
     response = client.embeddings(model=EMBED_MODEL, prompt=text)
     return response["embedding"]
 
