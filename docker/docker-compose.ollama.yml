@@ -26,4 +26,4 @@ services:
 volumes:
   ollama_data:
     external: true
-    name: docker_ollama_data
+    name: ollama_data
