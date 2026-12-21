@@ -13,6 +13,9 @@ tickets_team_SAP_S_4_Hana_Public_Cloud_-_SG.csv
 # Environment (contains secrets - use .env.example as template)
 .env
 
+# Virtual environment
+venv/
+
 # Test files at root (should be in tests/)
 test_*.py
 

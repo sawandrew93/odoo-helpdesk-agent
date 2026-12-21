@@ -7,6 +7,10 @@ services:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        limits:
+          cpus: '0.9'
 
   app:
     image: sawandrew/odoo-helpdesk-agent:latest
