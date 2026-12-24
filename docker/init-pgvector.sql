@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS kb_entries (
     status VARCHAR(32) DEFAULT 'active',
     source_url TEXT,
     source_row_id INTEGER,
-    embedding vector(384),
+    embedding vector(768),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );

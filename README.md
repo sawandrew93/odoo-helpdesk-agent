@@ -48,7 +48,8 @@ cp .env.example .env
 
 # 5. Ensure Ollama server has required model
 # On your Ollama server (192.168.46.240):
-#   ollama pull nomic-embed-text:latest    # for embeddings
+#   ollama pull bge-m3:latest             # for embeddings (1024-dim, default)
+#   ollama pull nomic-embed-text:latest   # alternative (768-dim)
 #   ollama pull llama3.1:latest            # for KB extraction
 
 # 6. Create tickets_raw.csv with your ticket export
@@ -63,11 +64,14 @@ cp kb_output/kb_draft_*.json kb_output/kb_final_*.json
 # 9. Import KB to database
 python scripts/import_kb.py kb_output/kb_final_*.json
 
-# 10. Start API server
+# 10. Start API server (keeps running)
 python run_app.py
 
-# 11. Test processing
+# 11. Test processing / search (server must be running from step 10)
 curl -X POST http://localhost:8000/tickets/9/process
+curl "http://localhost:8000/kb/search?q=wbs+element"
+# NOTE: `localhost` is the API server on your machine. The database it talks to
+# is set by DATABASE_URL in .env (local Postgres or Neon).
 ```
 
 ## Configuration (.env)
@@ -93,11 +97,18 @@ QDRANT_URL=http://localhost:6333
 # --- Ollama (Remote) ---
 OLLAMA_HOST=http://192.168.46.240:11434
 OLLAMA_MODEL=llama3.1:latest
-EMBEDDING_MODEL=nomic-embed-text:latest
+EMBEDDING_MODEL=bge-m3:latest
 
 # --- Google Sheets (Optional KB Source) ---
 GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit
 GOOGLE_SERVICE_ACCOUNT_KEY_PATH=./secrets/google-sa-key.json
+
+# --- Embedding model & vector dimension (important) ---
+# EMBEDDING_MODEL=bge-m3:latest  -> 1024-dim vectors
+# EMBEDDING_MODEL=nomic-embed-text:latest  -> 768-dim vectors
+# Pick ONE and keep it consistent. Your kb_entries.embedding column must match:
+#   ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);  -- for bge-m3
+#   ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(768);   -- for nomic-embed-text
 
 # --- Agent Behavior ---
 AGENT_LOG_PREFIX="[AI Agent] "
@@ -115,7 +126,7 @@ ENVIRONMENT=local
 
 ### Key Settings:
 - **OLLAMA_HOST**: Your remote Ollama server (default: http://192.168.46.240:11434)
-- **EMBEDDING_MODEL**: Must be pre-loaded on Ollama server (`nomic-embed-text:latest` recommended)
+- **EMBEDDING_MODEL**: Must be pre-loaded on Ollama server (`bge-m3:latest` recommended, 1024-dim; or `nomic-embed-text:latest`, 768-dim)
 - **OLLAMA_MODEL**: LLM for KB extraction (`llama3.1:latest` recommended)
 - **SIMILARITY_THRESHOLD**: Lower = more matches (0.25-0.35 for broader matching)
 
@@ -154,7 +165,45 @@ python scripts/import_kb.py kb_output/kb_final_*.json
 - **Progress Tracking**: Saves progress after each ticket
 - **Deduplication**: Groups similar tickets by problem hash
 - **LLM Extraction**: Uses Ollama (llama3.1:latest) for structured KB
-- **Embeddings**: Uses Ollama (nomic-embed-text:latest) - zero data egress
+- **Embeddings**: Uses Ollama (`bge-m3:latest` 1024-dim or `nomic-embed-text:latest` 768-dim) - zero data egress
+
+## KB Creation — Google Sheets or CSV (unified)
+
+`scripts/kb_create.py` merges the best of this repo and the `agy_agent` GitHub version into a single KB creation entry point. It supports two sources: **Google Sheets** and **CSV**, and can generate embeddings via **Ollama or any OpenAI-compatible LLM API**.
+
+```bash
+# 1. See what data is in your KB Google Sheet (columns + preview, no DB writes)
+python scripts/kb_create.py google-sheet inspect
+
+# 2. Update KB from Google Sheet (fetch rows -> embed -> upsert)
+python scripts/kb_create.py google-sheet sync
+
+# 3a. Import a structured KB CSV (columns: id,title,problem,solution,category,tags,...)
+python scripts/kb_create.py csv import kb_entries.csv --kind kb
+
+# 3b. Extract KB from a raw tickets CSV via LLM, then import
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 20
+
+# Preview without writing to the DB (useful before you have a DB/Ollama running)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --dry-run
+python scripts/kb_create.py google-sheet sync --dry-run
+```
+
+### Google Sheets setup (required for `google-sheet inspect|sync`)
+Your `.env` already defines `GOOGLE_SHEETS_URL` and `GOOGLE_SERVICE_ACCOUNT_KEY_PATH`, but the sheet and credentials must be provisioned first:
+
+1. Create a Google service account in the Google Cloud Console and download its JSON key.
+2. Save it to `./secrets/google-sa-key.json` (or set `GOOGLE_SERVICE_ACCOUNT_KEY_JSON`).
+3. Share your Google Sheet with the service account email (Viewer access).
+4. Set `GOOGLE_SHEETS_URL` in `.env` to your sheet URL.
+5. Expected Sheet columns: `id, title, problem, solution, category, tags, assigned_team, assigned_user, status, source_url, root_cause, risk_level, compliance_notes, prerequisites, confidence_score`.
+
+### LLM provider (for `csv import --kind tickets`)
+Set `LLM_PROVIDER=ollama` (default) or `LLM_PROVIDER=openai`, plus `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_CHAT_MODEL`, and `EMBEDDING_MODEL`. This matches the multi-provider support in the `agy_agent` repo (Ollama, OpenAI, vLLM, LiteLLM, OpenRouter, Groq).
+
+**Embedding dimensions:** `bge-m3:latest` produces 1024-dim vectors; `nomic-embed-text:latest` produces 768-dim. Your `kb_entries.embedding` column must match the model you choose (`ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` for bge-m3).
+
+The legacy `scripts/csv_to_kb.py` + `scripts/import_kb.py` two-step flow still works unchanged; `kb_create.py` is the unified replacement going forward.
 
 ## API Endpoints
 
@@ -293,7 +342,7 @@ odoo-helpdesk-agent/
 | Issue | Solution |
 |-------|----------|
 | `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running on remote |
-| `model not found` | `ollama pull nomic-embed-text:latest` on remote |
+| `model not found` | `ollama pull bge-m3:latest` (or `nomic-embed-text:latest`) on remote |
 | Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.25) |
 | Ticket not assigned | Check `ROUTING_RULES` category mapping |
 | DB connection failed | Ensure PostgreSQL + pgvector running |

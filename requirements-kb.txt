@@ -1,6 +1,13 @@
-# Minimal requirements for KB generation (scripts/csv_to_kb.py, scripts/fetch_tickets.py)
+# Minimal requirements for KB generation (scripts/csv_to_kb.py, scripts/fetch_tickets.py, scripts/kb_create.py)
 # Run: pip install -r requirements-kb.txt
 python-dotenv==1.0.1
 httpx==0.27.2
 ollama==0.6.5
 tenacity==8.2.3
+# Google Sheets KB source (kb_create.py google-sheet inspect|sync)
+gspread==6.2.1
+google-auth==2.63.7
+# PostgreSQL + pgvector DB writes (kb_create.py sync/import)
+sqlalchemy==2.1.10
+psycopg2-binary==2.9.13
+pgvector==0.5.1
