@@ -3,7 +3,7 @@
 AI-powered automation for Odoo Helpdesk tickets:
 - **KB Search**: Semantic search against knowledge base using pgvector
 - **Auto-Response**: Rich HTML log notes with suggested solutions
-- **Smart Routing**: Auto-assign to teams/users based on KB category
+- **Smart Routing**: Auto-assign to teams/users based on KB category (with leave-aware fallback)
 - **Drift Detection**: Compare AI suggestions vs human replies, suggest KB updates
 
 ## Architecture
@@ -27,6 +27,145 @@ AI-powered automation for Odoo Helpdesk tickets:
 
 **Zero Data Egress**: All ML runs on your Ollama server (embeddings + LLM). No data leaves your network.
 
+## How It Works
+
+### KB Extraction Pipeline (Batch - runs once or periodically)
+
+```
+tickets_raw.csv (334 unique tickets)
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  Deduplication                          │
+│  - Hash: ticket_name + description      │
+│  - Keeps first occurrence               │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  LLM Extraction (per ticket)            │
+│  Model: KB_LLM_MODEL (gpt-oss:20b)      │
+│  Input: Ticket Number, Subject, Customer,│
+│         Assignee, Team, Description,    │
+│         Log Notes                       │
+│  Output: Structured JSON:               │
+│  {                                       │
+│    title: "Concise summary",            │
+│    problem: "Clean symptoms",           │
+│    solution: ["Step 1", "Step 2", ...], │
+│    root_cause: "Technical reason",      │
+│    category: "procurement|finance_fi_co| │
+│              sales|project|...",         │
+│    tags: ["keyword1", "keyword2"],      │
+│    assigned_team: "Team from ticket",   │
+│    assigned_user: "User from ticket",   │
+│    risk_level: "Low/Medium/High",       │
+│    confidence_score: 0.0-1.0            │
+│  }                                       │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  Embedding Generation                   │
+│  Model: EMBEDDING_MODEL (bge-m3:latest) │
+│  Input: title + problem + solution +    │
+│         root_cause (concatenated)       │
+│  Output: 1024-dim vector (normalized)   │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  Database Upsert (pgvector)             │
+│  Table: kb_entries                      │
+│  Columns: id, title, problem, solution, │
+│           category, tags, assigned_team,│
+│           assigned_user, status,        │
+│           source_row_id, embedding,     │
+│           created_at, updated_at        │
+└─────────────────────────────────────────┘
+```
+
+### Ticket Processing Pipeline (Real-time - runs on each new ticket)
+
+```
+New Ticket Created in Odoo
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  Poller (60s interval)                  │
+│  - Fetches new/updated tickets          │
+│  - Checks processed_tickets (idempotent)│
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  1. Fetch Ticket from Odoo              │
+│     - get_ticket(ticket_id)             │
+│     - Includes: name, description,      │
+│       tags, messages                    │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  2. Search KB (Semantic Search)         │
+│     Query: ticket.name + "\n" +         │
+│            ticket.description           │
+│     Embedding: bge-m3:latest            │
+│     Search: pgvector cosine similarity  │
+│     Filter: score >= SIMILARITY_THRESHOLD│
+│     Limit: TOP_K_MATCHES (3)            │
+│     Returns: KBMatch[] with score       │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  3. Generate Log Note                   │
+│     If matches: generate_log_note()     │
+│       - Shows best match + confidence   │
+│       - Root cause, solution steps      │
+│       - Other possible matches          │
+│       - Internal review notes           │
+│       - Customer draft response         │
+│     If NO matches: generate_draft_note()│
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  4. Post Log Note to Odoo               │
+│     odoo.add_log_note(ticket_id, body)  │
+│     As internal note (comment)          │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  5. Assign Ticket (Leave-Aware)         │
+│     route_ticket() → category →         │
+│     ROUTING_RULES[category]             │
+│     resolve_assignee_ids():             │
+│       1. Try PRIMARY                    │
+│       2. If on leave → BACKUP           │
+│       3. If on leave → HOLIDAY          │
+│       4. Fallback to PRIMARY            │
+│     odoo.assign_ticket()                │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  6. Track in processed_tickets          │
+│     (idempotency for re-processing)     │
+└─────────────────────────────────────────┘
+```
+
+### Embedding Pipeline
+
+| Stage | Model | Input | Output |
+|-------|-------|-------|--------|
+| **KB Import** | `bge-m3:latest` | `title + problem + solution + root_cause` | 1024-dim vector → stored in `kb_entries.embedding` |
+| **Ticket Search** | `bge-m3:latest` | `ticket.name + "\n" + ticket.description` | 1024-dim vector → used for pgvector search |
+| **Normalization** | Automatic | Raw vector | L2-normalized (unit vector) for cosine similarity |
+
+---
+
 ## Quick Start (Local)
 
 ```bash
@@ -46,33 +185,221 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env with your credentials (see below)
 
-# 5. Ensure Ollama server has required model
-# On your Ollama server (192.168.46.240):
-#   ollama pull bge-m3:latest             # for embeddings (1024-dim, default)
-#   ollama pull nomic-embed-text:latest   # alternative (768-dim)
-#   ollama pull llama3.1:latest            # for KB extraction
+# 5. Ensure Ollama server has required models
+# On your Ollama server:
+#   ollama pull bge-m3:latest             # embeddings (1024-dim)
+#   ollama pull gpt-oss:20b               # KB extraction (quality)
+#   ollama pull llama3.1:8b               # Log notes (speed)
 
 # 6. Create tickets_raw.csv with your ticket export
 # (see CSV Format below)
 
-# 7. Extract KB from tickets (test with 10 first)
-python scripts/csv_to_kb.py --limit 10
+# 7. Extract KB from tickets (unified script)
+#    Uses KB_LLM_MODEL (gpt-oss:20b) for quality extraction
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 10
 
-# 8. Review draft, then finalize
-cp kb_output/kb_draft_*.json kb_output/kb_final_*.json
+# 8. Full extraction (resume supported)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets
 
-# 9. Import KB to database
-python scripts/import_kb.py kb_output/kb_final_*.json
-
-# 10. Start API server (keeps running)
+# 9. Start API server (keeps running)
 python run_app.py
 
-# 11. Test processing / search (server must be running from step 10)
+# 10. Test processing / search (server must be running)
 curl -X POST http://localhost:8000/tickets/9/process
 curl "http://localhost:8000/kb/search?q=wbs+element"
-# NOTE: `localhost` is the API server on your machine. The database it talks to
-# is set by DATABASE_URL in .env (local Postgres or Neon).
 ```
+
+---
+
+## Neon DB Setup (Production)
+
+### Prerequisites in Neon Console
+
+1. **Create project** at https://console.neon.tech
+2. **Enable pgvector** in Neon SQL Editor:
+   ```sql
+   CREATE EXTENSION IF NOT EXISTS vector;
+   ```
+3. **Get connection string** from Neon dashboard:
+   ```
+   postgresql+psycopg2://user:pass@ep-xxx.region.aws.neon.tech/dbname?sslmode=require
+   ```
+
+### Configure .env for Neon
+
+```bash
+# .env
+DATABASE_URL=postgresql+psycopg2://user:pass@ep-xxx.region.aws.neon.tech/dbname?sslmode=require
+VECTOR_BACKEND=pgvector
+```
+
+### Initialize Tables in Neon
+
+```bash
+# Run once to create tables
+/home/andrew/odoo-helpdesk-agent/venv/bin/python -c "from app.database import init_db; init_db()"
+
+# Verify
+psql "your-neon-connection-string" -c "\d kb_entries"
+# Should show: embedding vector(1024)
+```
+
+### Migrate Existing KB to Neon (Optional)
+
+```bash
+# Export from local
+/home/andrew/odoo-helpdesk-agent/venv/bin/python -c "
+from app.database import session_maker, KBEntry
+import json
+with session_maker() as s:
+    rows = s.query(KBEntry).all()
+data = [{'id':r.id,'title':r.title,'problem':r.problem,'solution':r.solution,
+         'category':r.category,'tags':list(r.tags) if r.tags else[],
+         'assigned_team':r.assigned_team,'assigned_user':r.assigned_user,
+         'status':r.status,'source_url':r.source_url,
+         'source_row_id':r.source_row_id,
+         'created_at':r.created_at.isoformat() if r.created_at else'',
+         'updated_at':r.updated_at.isoformat() if r.updated_at else''} for r in rows]
+with open('kb_export.json','w') as f: json.dump(data,f,indent=2)
+"
+
+# Point .env to Neon, then import
+/home/andrew/odoo-helpdesk-agent/venv/bin/python scripts/import_kb.py kb_export.json
+```
+
+---
+
+## Configuration (.env)
+
+```bash
+# --- Odoo (SaaS v20) ---
+ODOO_URL=https://your-company.odoo.com
+ODOO_DB=your-company
+ODOO_API_KEY=your_api_key_here
+ODOO_API_USER_LOGIN=ai-agent@company.com  # Optional: for attributing log notes
+
+# --- Polling ---
+POLLING_ENABLED=true
+POLLING_INTERVAL_SECONDS=60
+POLLING_BATCH_SIZE=50
+
+# --- Database ---
+# Local: postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
+# Neon:  postgresql+psycopg2://user:pass@ep-xxx.neon.tech/db?sslmode=require
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
+
+# --- Vector Search ---
+VECTOR_BACKEND=pgvector
+
+# --- Ollama Models (Different models for different tasks) ---
+OLLAMA_HOST=http://your-ollama-server:11434
+OLLAMA_API_KEY=your_ollama_bearer_token  # If Caddy-secured
+
+# Quality-focused (batch): KB extraction, drift detection
+KB_LLM_MODEL=gpt-oss:20b
+DRIFT_LLM_MODEL=gpt-oss:20b
+
+# Speed-focused (real-time): Log note generation
+RESPONDER_MODEL=llama3.1:8b
+
+# Embeddings
+EMBEDDING_MODEL=bge-m3:latest
+EMBEDDING_DIM=1024  # Auto-detected for bge-m3
+
+# Timeouts
+LLM_TIMEOUT_SECONDS=600  # For slower models like gpt-oss:20b
+
+# --- Agent Behavior ---
+SIMILARITY_THRESHOLD=0.30  # 0.25-0.40 for broader matching
+TOP_K_MATCHES=3
+
+# --- App ---
+APP_HOST=0.0.0.0
+APP_PORT=8000
+LOG_LEVEL=INFO
+ENVIRONMENT=local
+```
+
+---
+
+## KB Creation Commands (Unified)
+
+```bash
+# 1. Raw tickets CSV → KB (LLM extraction + embeddings)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 50
+
+# 2. Resume interrupted extraction
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 500 --resume
+
+# 3. Structured KB CSV → DB
+python scripts/kb_create.py csv import kb_entries.csv --kind kb
+
+# 4. Google Sheets ↔ DB
+python scripts/kb_create.py google-sheet inspect    # Preview Sheet
+python scripts/kb_create.py google-sheet sync       # Sheet → DB
+python scripts/kb_create.py google-sheet export     # DB → Sheet
+
+# 5. Dry-run (no DB writes)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --dry-run
+```
+
+### Google Sheets Setup
+
+1. Create Google Service Account → download JSON key
+2. Save to `./secrets/google-sa-key.json`
+3. Share Sheet with service account email (Viewer)
+4. Set in `.env`:
+   ```bash
+   GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit
+   GOOGLE_SERVICE_ACCOUNT_KEY_PATH=./secrets/google-sa-key.json
+   ```
+
+---
+
+## CSV Format (tickets_raw.csv)
+
+Required columns:
+```csv
+Ticket Number,Ticket Name,Customer,Assignee,Team,Description,Log Notes
+08199,"Reversal and Reposting...","Customer Name","Assignee Name","Team Name","Description...","Log Notes..."
+```
+
+---
+
+## API Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/health` | Health check (DB, Vector DB, Poller) |
+| POST | `/tickets/{id}/process` | Manually process a ticket |
+| POST | `/tickets/batch-process` | Process multiple tickets |
+| POST | `/kb/sync` | Sync KB from Google Sheets |
+| GET | `/kb/search?q=...` | Semantic search KB |
+| POST | `/drift/check` | Trigger drift detection |
+| GET | `/drift/suggestions` | Get pending drift suggestions |
+| GET | `/poller/status` | Poller statistics |
+| GET | `/odoo/test` | Test Odoo connection |
+| GET | `/odoo/poll-test` | Test polling fetch |
+
+---
+
+## Troubleshooting
+
+| Issue | Solution |
+|-------|----------|
+| `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running |
+| `model not found` | `ollama pull bge-m3:latest` / `ollama pull gpt-oss:20b` |
+| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.30) |
+| Ticket not assigned | Check `ROUTING_RULES` category mapping |
+| DB connection failed | Ensure PostgreSQL + pgvector running; check `DATABASE_URL` |
+| Embedding dimension mismatch | `ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` |
+| Neon table not found | Run `CREATE EXTENSION IF NOT EXISTS vector;` in Neon SQL Editor |
+
+---
+
+## License
+
+MIT
 
 ## Configuration (.env)
 
