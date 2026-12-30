@@ -85,7 +85,11 @@ class Settings:
         self.ollama_host = _get_env("OLLAMA_HOST", "http://localhost:11434")
         self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
         self.ollama_model = _get_env("OLLAMA_MODEL", "llama3.1:latest")
-        self.embedding_model = _get_env("EMBEDDING_MODEL", "nomic-embed-text:latest")
+        self.embedding_model = _get_env("EMBEDDING_MODEL", "bge-m3:latest")
+
+        # Embedding dimension (auto-detected from model name, or override via EMBEDDING_DIM)
+        # bge-m3:latest = 1024, nomic-embed-text:latest = 768
+        self.embedding_dim = _get_env_int("EMBEDDING_DIM", self._default_embedding_dim())
 
         # --- Agent Behavior ---
         self.agent_log_prefix = _get_env("AGENT_LOG_PREFIX", "[AI Agent] ")
@@ -122,6 +126,22 @@ class Settings:
             if path.exists():
                 return json.loads(path.read_text())
         raise ValueError("Google credentials not found. Set GOOGLE_SERVICE_ACCOUNT_KEY_PATH or GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
+
+    def _default_embedding_dim(self) -> int:
+        """Auto-detect embedding dimension from model name."""
+        model = self.embedding_model.lower()
+        if "bge-m3" in model:
+            return 1024
+        if "nomic-embed-text" in model:
+            return 768
+        if "bge-large" in model or "bge-base" in model:
+            return 1024
+        if "text-embedding-3-large" in model:
+            return 3072
+        if "text-embedding-3-small" in model or "text-embedding-ada-002" in model:
+            return 1536
+        # Default to 768 for unknown models
+        return 768
 
 
 @lru_cache

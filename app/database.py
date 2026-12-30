@@ -30,7 +30,7 @@ class KBEntry(Base):
     status = Column(String(32), default="active", nullable=False)
     source_url = Column(Text, nullable=True)
     source_row_id = Column(Integer, nullable=True)
-    embedding = Column(Vector(768), nullable=True)  # nomic-embed-text produces 768-dim vectors
+    embedding = Column(Vector(settings.embedding_dim), nullable=True)  # dimension from EMBEDDING_DIM or auto-detected
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -2,6 +2,8 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 
 -- Create KB entries table with vector column
+-- EMBEDDING_DIM: 1024 for bge-m3:latest, 768 for nomic-embed-text:latest
+-- Change the vector dimension below to match your EMBEDDING_MODEL
 CREATE TABLE IF NOT EXISTS kb_entries (
     id VARCHAR(64) PRIMARY KEY,
     title TEXT NOT NULL,
@@ -14,7 +16,7 @@ CREATE TABLE IF NOT EXISTS kb_entries (
     status VARCHAR(32) DEFAULT 'active',
     source_url TEXT,
     source_row_id INTEGER,
-    embedding vector(768),
+    embedding vector(1024),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );

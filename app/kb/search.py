@@ -51,9 +51,9 @@ def get_vector_client() -> VectorClient:
         except Exception:
             _vector_client.client.create_collection(
                 collection_name="kb_entries",
-                vectors_config={"size": 768, "distance": "Cosine"},  # nomic-embed-text produces 768-dim vectors
+                vectors_config={"size": settings.embedding_dim, "distance": "Cosine"},
             )
-            logger.info("Created Qdrant collection: kb_entries")
+            logger.info(f"Created Qdrant collection: kb_entries (dim={settings.embedding_dim})")
 
     elif backend == VectorBackend.PGVECTOR:
         from app.database import session_maker
@@ -124,10 +124,9 @@ class PgVectorSearch(VectorSearch):
 
         query_vector = embed_text(query)
         # Use raw SQL for cosine similarity with pgvector
-        # Use CAST function instead of :: cast to avoid parameter binding issues
+        # Only select columns that exist in the kb_entries table
         sql = text("""
             SELECT id, title, problem, solution, category, tags, assigned_team, assigned_user, status,
-                   root_cause, risk_level, compliance_notes, prerequisites, confidence_score,
                    1 - (embedding <=> CAST(:query_vector AS vector)) AS similarity
             FROM kb_entries
             WHERE status = 'active' AND embedding IS NOT NULL
@@ -150,11 +149,12 @@ class PgVectorSearch(VectorSearch):
                     assigned_team=row.assigned_team,
                     assigned_user=row.assigned_user,
                     status=row.status,
-                    root_cause=row.root_cause,
-                    risk_level=row.risk_level,
-                    compliance_notes=row.compliance_notes,
-                    prerequisites=row.prerequisites,
-                    confidence_score=row.confidence_score,
+                    # These fields don't exist in the DB table yet; use defaults
+                    root_cause=None,
+                    risk_level="Medium",
+                    compliance_notes=None,
+                    prerequisites=None,
+                    confidence_score=0.8,
                 )
                 matches.append(KBMatch(entry=entry, score=row.similarity))
             return matches
