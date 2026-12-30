@@ -84,7 +84,13 @@ class Settings:
         # --- Embeddings & LLM (Ollama) ---
         self.ollama_host = _get_env("OLLAMA_HOST", "http://localhost:11434")
         self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
-        self.ollama_model = _get_env("OLLAMA_MODEL", "llama3.1:latest")
+
+        # Different models for different tasks (quality vs speed tradeoff)
+        self.kb_llm_model = os.getenv("KB_LLM_MODEL", "gpt-oss-20b")      # KB extraction, drift (quality)
+        self.drift_llm_model = os.getenv("DRIFT_LLM_MODEL", "gpt-oss-20b") # Drift detection (quality)
+        self.responder_model = os.getenv("RESPONDER_MODEL", "llama3.1:8b")  # Log notes (speed)
+        self.ollama_model = self.responder_model  # Backward compat
+
         self.embedding_model = _get_env("EMBEDDING_MODEL", "bge-m3:latest")
 
         # Embedding dimension (auto-detected from model name, or override via EMBEDDING_DIM)

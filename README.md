@@ -164,8 +164,83 @@ python scripts/import_kb.py kb_output/kb_final_*.json
 - **Resume Support**: `--resume` skips already processed tickets
 - **Progress Tracking**: Saves progress after each ticket
 - **Deduplication**: Groups similar tickets by problem hash
-- **LLM Extraction**: Uses Ollama (llama3.1:latest) for structured KB
+- **LLM Extraction**: Uses Ollama (configurable: `KB_LLM_MODEL` for quality, `RESPONDER_MODEL` for speed)
 - **Embeddings**: Uses Ollama (`bge-m3:latest` 1024-dim or `nomic-embed-text:latest` 768-dim) - zero data egress
+
+## KB Data Flow Quick Reference
+
+### Data Sources → Knowledge Base (PostgreSQL + pgvector)
+
+| Source | Command | Direction | Use Case |
+|--------|---------|-----------|----------|
+| **Raw Tickets CSV** | `kb_create.py csv import tickets_raw.csv --kind tickets` | CSV → DB | Initial KB build from Odoo export |
+| **Structured KB CSV** | `kb_create.py csv import kb_entries.csv --kind kb` | CSV → DB | Bulk import curated KB entries |
+| **Google Sheets** | `kb_create.py google-sheet sync` | Sheets → DB | Team-maintained KB in Sheets |
+| **Database** | `kb_create.py google-sheet export` | DB → Sheets | Backup / share with non-tech users |
+
+### Google Sheets ↔ Database (Bidirectional)
+
+```bash
+# 1. Setup: Create service account, share Sheet, set GOOGLE_SHEETS_URL in .env
+
+# 2. Preview Sheet data (no DB writes)
+python scripts/kb_create.py google-sheet inspect
+
+# 3. Import from Google Sheets → Database
+python scripts/kb_create.py google-sheet sync --dry-run   # Preview
+python scripts/kb_create.py google-sheet sync              # Execute
+
+# 4. Export from Database → Google Sheets (for review/editing)
+python scripts/kb_create.py google-sheet export
+
+# 5. Team edits in Google Sheets → Re-import
+python scripts/kb_create.py google-sheet sync
+```
+
+### Raw Tickets CSV → KB (LLM Extraction)
+
+```bash
+# Test with 5 tickets (dry-run: no DB, no embeddings)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 5 --dry-run
+
+# Extract with quality model (gpt-oss-20b via KB_LLM_MODEL)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 50
+
+# Resume if interrupted
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 500 --resume
+
+# Full run (all ~16k tickets)
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets
+```
+
+### Structured KB CSV → Database
+
+```bash
+# Preview
+python scripts/kb_create.py csv import kb_entries.csv --kind kb --dry-run
+
+# Import (idempotent upsert)
+python scripts/kb_create.py csv import kb_entries.csv --kind kb
+
+# With reset (truncate first)
+python scripts/kb_create.py csv import kb_entries.csv --kind kb --reset
+```
+
+### Model Configuration (Quality vs Speed)
+
+| Task | Env Var | Recommended Model | Speed |
+|------|---------|-------------------|-------|
+| **KB Extraction** (batch) | `KB_LLM_MODEL` | `gpt-oss-20b`, `llama3.3:70b` | Slow OK |
+| **Drift Detection** (batch) | `DRIFT_LLM_MODEL` | `gpt-oss-20b`, `llama3.3:70b` | Slow OK |
+| **Log Notes** (real-time) | `RESPONDER_MODEL` | `llama3.1:8b`, `qwen2.5:7b` | Fast needed |
+| **Embeddings** | `EMBEDDING_MODEL` | `bge-m3:latest` (1024-dim) | Fast |
+
+```bash
+# Pull models on Ollama server
+ollama pull bge-m3:latest             # Embeddings (1024-dim)
+ollama pull gpt-oss-20b               # KB extraction (quality)
+ollama pull llama3.1:8b               # Responder (speed)
+```
 
 ## KB Creation — Google Sheets or CSV (unified)
 
@@ -337,15 +412,58 @@ odoo-helpdesk-agent/
 └── README.md
 ```
 
+## FAQ
+
+### Do I need to delete/recreate KB after column changes?
+
+**No.** The columns removed (`security_classification`, `compliance_notes`) were never in the database table - they only existed in draft JSON and Google Sheets export. The database schema is unchanged for the columns that matter.
+
+**What changed:**
+- Removed unused columns from code paths (cleaner code)
+- Kept all useful fields in draft JSON: `risk_level`, `confidence_score`, `created_from_tickets`, `root_cause`, `prerequisites`, `source_url`, `status`, timestamps
+- Database table still has: `id, title, problem, solution, category, tags, assigned_team, assigned_user, status, source_url, source_row_id, embedding, created_at, updated_at`
+
+**If you previously used `import_kb.py` with old code:** The new version only writes columns that exist in the table, so it's safe to re-import existing drafts.
+
+### How to reset KB completely (all data stores)
+
+Use this when switching models, changing embedding dimensions, or starting fresh:
+
+```bash
+# 1. Clear database tables (KB entries, drift suggestions, processed tickets)
+docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c \
+  "TRUNCATE TABLE kb_entries, kb_suggestions, processed_tickets RESTART IDENTITY CASCADE;"
+
+# 2. Clear progress tracking & draft files
+rm -f kb_output/progress.json kb_output/kb_draft_*.json kb_output/audit_*.log
+
+# 3. Verify empty
+docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c "SELECT count(*) FROM kb_entries;"
+# Should return 0
+```
+
+**Quick one-liner:**
+```bash
+docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c "TRUNCATE TABLE kb_entries, kb_suggestions, processed_tickets RESTART IDENTITY CASCADE;" && rm -f kb_output/progress.json kb_output/kb_draft_*.json kb_output/audit_*.log
+```
+
+### Alternative: Using kb_create.py --reset flag
+
+```bash
+# Truncates kb_entries only, keeps drift/processed tables
+python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --reset
+```
+
 ## Troubleshooting
 
 | Issue | Solution |
 |-------|----------|
 | `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running on remote |
 | `model not found` | `ollama pull bge-m3:latest` (or `nomic-embed-text:latest`) on remote |
-| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.25) |
+| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.30) |
 | Ticket not assigned | Check `ROUTING_RULES` category mapping |
 | DB connection failed | Ensure PostgreSQL + pgvector running |
+| Embedding dimension mismatch | Run `ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` for bge-m3 |
 
 ## License
 

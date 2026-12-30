@@ -140,8 +140,6 @@ def generate_log_note(ticket: OdooTicket, matches: List[KBMatch]) -> str:
     html_parts.append(f'<p><strong>Suggested Team:</strong> {_escape_html(best.entry.assigned_team or "N/A")}</p>')
     html_parts.append(f'<p><strong>Suggested Assignee:</strong> {_escape_html(best.entry.assigned_user or "N/A")}</p>')
     html_parts.append(f'<p><strong>Risk Level:</strong> {_escape_html(best.entry.risk_level or "Medium")}</p>')
-    if best.entry.compliance_notes:
-        html_parts.append(f'<p><strong>Compliance:</strong> {_escape_html(best.entry.compliance_notes)}</p>')
     html_parts.append(f'<p><strong>Prerequisites:</strong> {_escape_html(best.entry.prerequisites or "Standard access")}</p>')
 
     # Customer Draft Response

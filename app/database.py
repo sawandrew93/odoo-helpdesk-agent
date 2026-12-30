@@ -19,7 +19,7 @@ class Base(DeclarativeBase):
 class KBEntry(Base):
     __tablename__ = "kb_entries"
 
-    id = Column(String(64), primary_key=True)
+    id = Column(String(64), primary_key=True)  # ticket-{number}, serves as both ID and source reference
     title = Column(Text, nullable=False)
     problem = Column(Text, nullable=False)
     solution = Column(Text, nullable=False)
@@ -28,8 +28,7 @@ class KBEntry(Base):
     assigned_team = Column(String(128), nullable=True)
     assigned_user = Column(String(256), nullable=True)
     status = Column(String(32), default="active", nullable=False)
-    source_url = Column(Text, nullable=True)
-    source_row_id = Column(Integer, nullable=True)
+    source_row_id = Column(Integer, nullable=True)  # Google Sheets row number
     embedding = Column(Vector(settings.embedding_dim), nullable=True)  # dimension from EMBEDDING_DIM or auto-detected
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

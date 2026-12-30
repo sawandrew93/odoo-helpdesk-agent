@@ -53,20 +53,21 @@ KB_OUTPUT_DIR.mkdir(exist_ok=True)
 
 # Columns that exist in the `kb_entries` table (app/database.py).
 # Kept exactly in sync with UPSERT_SQL below. Extra metadata fields
-# (root_cause, security_classification, risk_level, confidence_score, ...)
+# (root_cause, risk_level, confidence_score, prerequisites, created_from_tickets, ...)
 # live in the entry dict / draft JSON but are NOT written to DB unless
 # you add those columns via migration.
 KB_COLUMNS = [
     "id", "title", "problem", "solution", "category", "tags", "assigned_team",
-    "assigned_user", "status", "source_url", "source_row_id",
+    "assigned_user", "status", "source_row_id",
     "embedding", "created_at", "updated_at",
 ]
 
 REQUIRED_KB_FIELDS = ("title", "problem", "solution")
 
 DEFAULT_STATUS = "active"
-DEFAULT_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text:latest")
-DEFAULT_CHAT_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:latest")
+DEFAULT_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "bge-m3:latest")
+DEFAULT_CHAT_MODEL = os.getenv("RESPONDER_MODEL", "llama3.1:8b")
+DEFAULT_KB_LLM_MODEL = os.getenv("KB_LLM_MODEL", "gpt-oss-20b")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -177,10 +178,9 @@ def sheet_row_to_entry(row: dict[str, Any], row_idx: int) -> dict[str, Any]:
     except (TypeError, ValueError):
         confidence = 0.8
 
+    entry_id = str(row.get("id") or f"ticket-{row_idx}")
     entry = {
-        "id": str(row.get("id") or f"ticket-{row_idx}"),
-        "source_ticket_id": str(row.get("source_ticket_id") or row.get("id") or f"ticket-{row_idx}"),
-        "source_url": row.get("source_url") or "",
+        "id": entry_id,
         "title": str(row.get("title") or ""),
         "problem": str(row.get("problem") or ""),
         "solution": str(row.get("solution") or ""),
@@ -190,12 +190,10 @@ def sheet_row_to_entry(row: dict[str, Any], row_idx: int) -> dict[str, Any]:
         "assigned_team": str(row.get("assigned_team") or ""),
         "assigned_user": str(row.get("assigned_user") or ""),
         "status": str(row.get("status") or DEFAULT_STATUS) or DEFAULT_STATUS,
-        "security_classification": str(row.get("security_classification") or "Internal"),
-        "compliance_notes": str(row.get("compliance_notes") or ""),
         "prerequisites": str(row.get("prerequisites") or ""),
         "risk_level": str(row.get("risk_level") or "Medium"),
         "confidence_score": confidence,
-        "created_from_tickets": [str(row.get("source_ticket_id") or f"ticket-{row_idx}")],
+        "created_from_tickets": [entry_id],
         "source_row_id": row_idx,
         "created_at": now_iso(),
         "updated_at": now_iso(),
@@ -214,7 +212,7 @@ def csv_row_to_kb_entry(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a structured KB CSV row into a KB entry dict."""
     tags_raw = row.get("tags") or ""
     tags = [t.strip() for t in str(tags_raw).split(",") if t.strip()] if tags_raw else []
-    created_from = row.get("created_from_tickets") or row.get("source_ticket_id") or row.get("id") or ""
+    created_from = row.get("created_from_tickets") or row.get("id") or ""
     created_from_list = [t.strip() for t in str(created_from).split(",") if t.strip()] if created_from else []
     confidence = row.get("confidence_score")
     try:
@@ -224,8 +222,6 @@ def csv_row_to_kb_entry(row: dict[str, Any]) -> dict[str, Any]:
     entry_id = str(row.get("id") or f"ticket-{created_from_list[0]}" if created_from_list else "ticket-unk")
     return {
         "id": entry_id,
-        "source_ticket_id": str(row.get("source_ticket_id") or entry_id),
-        "source_url": str(row.get("source_url") or ""),
         "title": str(row.get("title") or ""),
         "problem": str(row.get("problem") or ""),
         "solution": str(row.get("solution") or ""),
@@ -235,8 +231,6 @@ def csv_row_to_kb_entry(row: dict[str, Any]) -> dict[str, Any]:
         "assigned_team": str(row.get("assigned_team") or ""),
         "assigned_user": str(row.get("assigned_user") or ""),
         "status": str(row.get("status") or DEFAULT_STATUS) or DEFAULT_STATUS,
-        "security_classification": str(row.get("security_classification") or "Internal"),
-        "compliance_notes": str(row.get("compliance_notes") or ""),
         "prerequisites": str(row.get("prerequisites") or ""),
         "risk_level": str(row.get("risk_level") or "Medium"),
         "confidence_score": confidence,
@@ -264,7 +258,11 @@ Extract these fields:
 2. problem: Clean problem description - symptoms only, no greetings/auto-replies/signatures
 3. solution: Numbered actionable steps that FIXED the issue. Look at the LAST consultant reply in Log Notes for the actual resolution.
 4. root_cause: Technical/business reason why the issue happened.
-5. category: snake_case (e.g., ap_invoice_reversal, rpa_automation, sap_access_issues)
+5. category: MUST be one of these exact SAP S/4 modules:
+   procurement, supply_chain, sales, project,
+   finance_fi_co, group_reporting, manufacturing,
+   sac_technical_integration
+   (Map ticket content to the closest module)
 6. tags: Relevant keywords (max 5)
 7. assigned_team: Team name from ticket
 8. assigned_user: Assignee email or name from ticket
@@ -354,16 +352,13 @@ def _pg_array(values: list[str]) -> str:
 
 UPSERT_SQL = """
 INSERT INTO kb_entries (
-    id, source_url, title, problem, solution, category,
-    tags, assigned_team, assigned_user, status,
+    id, title, problem, solution, category, tags, assigned_team, assigned_user, status,
     source_row_id, embedding, created_at, updated_at
 ) VALUES (
-    :id, :source_url, :title, :problem, :solution,
-    :category, :tags, :assigned_team, :assigned_user, :status,
+    :id, :title, :problem, :solution, :category, :tags, :assigned_team, :assigned_user, :status,
     :source_row_id, :embedding, :created_at, :updated_at
 )
 ON CONFLICT (id) DO UPDATE SET
-    source_url = EXCLUDED.source_url,
     title = EXCLUDED.title,
     problem = EXCLUDED.problem,
     solution = EXCLUDED.solution,
@@ -378,11 +373,10 @@ ON CONFLICT (id) DO UPDATE SET
 """
 
 # NOTE: UPSERT_SQL mirrors KB_COLUMNS exactly (the columns that exist in the
-# `kb_entries` table per app/database.py). `root_cause`, `security_classification`,
-# `risk_level`, `confidence_score`, `compliance_notes`, `prerequisites`,
-# `source_ticket_id`, `created_from_tickets` are kept in the entry dict (useful
-# draft metadata) but are not table columns, so they are intentionally excluded
-# from the INSERT. They are preserved in kb_output/kb_draft_*.json.
+# `kb_entries` table per app/database.py). `root_cause`, `risk_level`,
+# `confidence_score`, `prerequisites`, `created_from_tickets` are kept in the
+# entry dict (useful draft metadata) but are not table columns, so they are
+# intentionally excluded from the INSERT. They are preserved in kb_output/kb_draft_*.json.
 
 
 def prepare_entry_params(entry: dict[str, Any], embedding: list[float] | None) -> dict[str, Any]:
@@ -531,8 +525,6 @@ def cmd_google_sheet_export(args: argparse.Namespace) -> int:
             created_from = [t.strip() for t in created_from.strip("{}").split(",") if t.strip()]
         sheet_rows.append({
             "id": r.id,
-            "source_ticket_id": getattr(r, "source_ticket_id", r.id) or r.id,
-            "source_url": getattr(r, "source_url", None) or "",
             "title": r.title,
             "problem": r.problem,
             "solution": r.solution,
@@ -542,8 +534,6 @@ def cmd_google_sheet_export(args: argparse.Namespace) -> int:
             "assigned_team": getattr(r, "assigned_team", None) or "",
             "assigned_user": getattr(r, "assigned_user", None) or "",
             "status": r.status,
-            "security_classification": getattr(r, "security_classification", None) or "",
-            "compliance_notes": getattr(r, "compliance_notes", None) or "",
             "prerequisites": getattr(r, "prerequisites", None) or "",
             "risk_level": getattr(r, "risk_level", None) or "",
             "confidence_score": getattr(r, "confidence_score", None) or "",
@@ -615,7 +605,9 @@ def cmd_csv_import(args: argparse.Namespace) -> int:
 
     if args.kind == "tickets":
         # LLM extraction step (multi-provider: Ollama or OpenAI-compatible)
-        llm = KBLLMClient(provider=args.llm_provider, chat_model=args.llm_model)
+        # Use KB_LLM_MODEL (quality-focused) for extraction, not the fast responder model
+        kb_model = args.llm_model if args.llm_model != DEFAULT_CHAT_MODEL else DEFAULT_KB_LLM_MODEL
+        llm = KBLLMClient(provider=args.llm_provider, chat_model=kb_model)
         print(f"Extracting KB via LLM ({args.llm_provider} / {llm.chat_model})...")
         for i, row in enumerate(unique_rows, 1):
             ticket_num = str(row.get("Ticket Number", "")).strip()
@@ -756,7 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--status", default=None, help="Only sync rows with this status")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview without writing to DB")
     p_sync.add_argument("--llm-provider", default=os.getenv("LLM_PROVIDER", "ollama"), choices=["ollama", "openai"])
-    p_sync.add_argument("--llm-model", default=DEFAULT_CHAT_MODEL, help="Chat model (unused for sheet sync; kept for symmetry)")
+    p_sync.add_argument("--llm-model", default=DEFAULT_CHAT_MODEL, help="Chat model for embeddings (unused for sheet sync; kept for symmetry)")
     p_sync.add_argument("--embed-model", default=None, help="Embedding model")
     p_sync.set_defaults(func=cmd_google_sheet_sync)
 
@@ -779,7 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--dry-run", action="store_true", help="Preview without writing to DB")
     p_import.add_argument("--reset", action="store_true", help="Truncate kb_entries before import")
     p_import.add_argument("--llm-provider", default=os.getenv("LLM_PROVIDER", "ollama"), choices=["ollama", "openai"])
-    p_import.add_argument("--llm-model", default=DEFAULT_CHAT_MODEL, help="Chat model for ticket extraction")
+    p_import.add_argument("--llm-model", default=DEFAULT_KB_LLM_MODEL, help="Chat model for ticket extraction (quality-focused)")
     p_import.add_argument("--embed-model", default=None, help="Embedding model")
     p_import.set_defaults(func=cmd_csv_import)
 

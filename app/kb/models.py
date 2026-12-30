@@ -23,10 +23,9 @@ class KBEntry:
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
-    # Additional fields used by responder and drift detection
+    # Additional fields used by responder (kept in draft JSON, not in DB)
     root_cause: Optional[str] = None
     risk_level: Optional[str] = None
-    compliance_notes: Optional[str] = None
     prerequisites: Optional[str] = None
     confidence_score: Optional[float] = None
 
@@ -53,7 +52,6 @@ class KBEntry:
             "source_row_id": self.source_row_id,
             "root_cause": self.root_cause,
             "risk_level": self.risk_level,
-            "compliance_notes": self.compliance_notes,
             "prerequisites": self.prerequisites,
             "confidence_score": self.confidence_score,
         }
@@ -74,7 +72,6 @@ class KBEntry:
             source_row_id=row_id,
             root_cause=row.get("root_cause"),
             risk_level=row.get("risk_level"),
-            compliance_notes=row.get("compliance_notes"),
             prerequisites=row.get("prerequisites"),
             confidence_score=float(row.get("confidence_score", 0.8)) if row.get("confidence_score") else None,
         )

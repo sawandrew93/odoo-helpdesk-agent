@@ -152,7 +152,6 @@ class PgVectorSearch(VectorSearch):
                     # These fields don't exist in the DB table yet; use defaults
                     root_cause=None,
                     risk_level="Medium",
-                    compliance_notes=None,
                     prerequisites=None,
                     confidence_score=0.8,
                 )

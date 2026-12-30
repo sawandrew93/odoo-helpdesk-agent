@@ -90,18 +90,18 @@ def process_ticket(ticket_id: int) -> ProcessingResult:
         log_note_added = True
         logger.info(f"Added log note to ticket {ticket_id} (author_id={author_id})")
 
-        # 4. Assign ticket
+        # 4. Assign ticket (with leave-aware fallback)
         routing = route_ticket(
             {"tag_ids": ticket.tag_ids, "team_id": ticket.team_id, "user_id": ticket.user_id},
             matches,
         )
-        team_id, user_id = resolve_assignee_ids(odoo, routing)
+        team_id, user_id, assignment_info = resolve_assignee_ids(odoo, routing)
 
         assigned = False
         if team_id or user_id:
             odoo.assign_ticket(ticket_id, user_id=user_id, team_id=team_id)
             assigned = True
-            logger.info(f"Assigned ticket {ticket_id} to team={team_id}, user={user_id}")
+            logger.info(f"Assigned ticket {ticket_id} to team={team_id}, user={user_id} (source: {assignment_info.get('source')})")
 
         # 5. Track processed ticket
         with get_session() as session:
@@ -110,7 +110,7 @@ def process_ticket(ticket_id: int) -> ProcessingResult:
                 odoo_ticket_key=ticket.name,
                 kb_matches=[m.to_dict() for m in matches],
                 log_note_added=log_note_added,
-                assigned_to=f"team:{team_id},user:{user_id}" if assigned else None,
+                assigned_to=f"team:{team_id},user:{user_id} (source: {assignment_info.get('source')})" if assigned else None,
             )
             session.add(pt)
             session.commit()
