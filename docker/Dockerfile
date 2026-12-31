@@ -17,7 +17,12 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 # Copy application code
 COPY app/ ./app/
+COPY scripts/ ./scripts/
 COPY jobs/ ./jobs/
+COPY run_app.py ./
+
+# Add scripts to Python path for kb_llm imports
+ENV PYTHONPATH=/app:/app/scripts
 
 # Create non-root user
 RUN useradd --create-home --shell /bin/bash appuser && \
@@ -26,4 +31,4 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "run_app.py"]

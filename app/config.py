@@ -1,9 +1,12 @@
 # app/config.py
-# Configuration management - simple class with env loading (no pydantic BaseSettings)
+# Configuration management using Pydantic Settings v2
 import os
+import json
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional, List
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Load .env file
 try:
@@ -13,106 +16,93 @@ except ImportError:
     pass
 
 
-def _get_env(key: str, default: str = None) -> str:
-    """Get environment variable with optional default."""
-    value = os.getenv(key)
-    if value is None and default is not None:
-        return default
-    if value is None:
-        raise ValueError(f"Required environment variable {key} not set")
-    return value
+def _parse_list(v: str | List[str]) -> List[str]:
+    """Parse comma-separated string to list."""
+    if isinstance(v, list):
+        return v
+    if not v:
+        return []
+    return [item.strip() for item in v.split(",") if item.strip()]
 
 
-def _get_env_bool(key: str, default: bool = False) -> bool:
-    """Get environment variable as boolean."""
-    value = os.getenv(key)
-    if value is None:
-        return default
-    return value.lower() in ("true", "1", "yes", "on")
-
-
-def _get_env_int(key: str, default: int = 0) -> int:
-    """Get environment variable as integer."""
-    value = os.getenv(key)
-    if value is None:
-        return default
-    return int(value)
-
-
-def _get_env_float(key: str, default: float = 0.0) -> float:
-    """Get environment variable as float."""
-    value = os.getenv(key)
-    if value is None:
-        return default
-    return float(value)
-
-
-class Settings:
+class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
-    def __init__(self):
-        # --- Environment ---
-        self.environment = _get_env("ENVIRONMENT", "local")
-        self.log_level = _get_env("LOG_LEVEL", "INFO")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
 
-        # --- Odoo ---
-        self.odoo_url = _get_env("ODOO_URL")
-        self.odoo_db = _get_env("ODOO_DB")
-        # Username not needed - API key only authentication via /json/2 endpoint
-        self.odoo_api_key = _get_env("ODOO_API_KEY")
-        # Dedicated API user login (optional) - used to attribute AI log notes to this user
-        self.odoo_api_user_login = os.getenv("ODOO_API_USER_LOGIN")
+    # --- Environment ---
+    environment: str = Field(default="local", validation_alias="ENVIRONMENT")
+    log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
-        # Polling settings
-        self.polling_enabled = _get_env_bool("POLLING_ENABLED", True)
-        self.polling_interval_seconds = _get_env_int("POLLING_INTERVAL_SECONDS", 60)
-        self.polling_batch_size = _get_env_int("POLLING_BATCH_SIZE", 50)
+    # --- Odoo ---
+    odoo_url: str = Field(default="https://test.odoo.com", validation_alias="ODOO_URL")
+    odoo_db: str = Field(default="test", validation_alias="ODOO_DB")
+    odoo_api_key: str = Field(default="test_key", validation_alias="ODOO_API_KEY")
+    odoo_api_user_login: Optional[str] = Field(default=None, validation_alias="ODOO_API_USER_LOGIN")
+    odoo_timeout: int = Field(default=60, validation_alias="ODOO_TIMEOUT")
 
-        # --- Database ---
-        self.database_url = _get_env("DATABASE_URL")
+    # Polling settings
+    polling_enabled: bool = Field(default=True, validation_alias="POLLING_ENABLED")
+    polling_interval_seconds: int = Field(default=60, validation_alias="POLLING_INTERVAL_SECONDS")
+    polling_batch_size: int = Field(default=50, validation_alias="POLLING_BATCH_SIZE")
 
-        # --- Vector Backend ---
-        self.vector_backend = _get_env("VECTOR_BACKEND", "qdrant")
-        self.qdrant_url = _get_env("QDRANT_URL", "http://localhost:6333")
-        self.qdrant_api_key = os.getenv("QDRANT_API_KEY")
+    # --- Database ---
+    database_url: str = Field(default="postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent", validation_alias="DATABASE_URL")
 
-        # --- Google Sheets ---
-        self.google_sheets_url = _get_env("GOOGLE_SHEETS_URL")
-        self.google_service_account_key_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_PATH")
-        self.google_service_account_key_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
+    # --- Vector Backend ---
+    vector_backend: str = Field(default="pgvector", validation_alias="VECTOR_BACKEND")
+    qdrant_url: str = Field(default="http://localhost:6333", validation_alias="QDRANT_URL")
+    qdrant_api_key: Optional[str] = Field(default=None, validation_alias="QDRANT_API_KEY")
 
-        # --- Embeddings & LLM (Ollama) ---
-        self.ollama_host = _get_env("OLLAMA_HOST", "http://localhost:11434")
-        self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
+    # --- Google Sheets ---
+    google_sheets_url: str = Field(default="https://docs.google.com/spreadsheets/d/test/edit", validation_alias="GOOGLE_SHEETS_URL")
+    google_service_account_key_path: Optional[str] = Field(default=None, validation_alias="GOOGLE_SERVICE_ACCOUNT_KEY_PATH")
+    google_service_account_key_json: Optional[str] = Field(default=None, validation_alias="GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
 
-        # Different models for different tasks (quality vs speed tradeoff)
-        self.kb_llm_model = os.getenv("KB_LLM_MODEL", "gpt-oss-20b")      # KB extraction, drift (quality)
-        self.drift_llm_model = os.getenv("DRIFT_LLM_MODEL", "gpt-oss-20b") # Drift detection (quality)
-        self.responder_model = os.getenv("RESPONDER_MODEL", "llama3.1:8b")  # Log notes (speed)
-        self.ollama_model = self.responder_model  # Backward compat
+    # --- Embeddings & LLM (Ollama) ---
+    ollama_host: str = Field(default="http://localhost:11434", validation_alias="OLLAMA_HOST")
+    ollama_api_key: Optional[str] = Field(default=None, validation_alias="OLLAMA_API_KEY")
 
-        self.embedding_model = _get_env("EMBEDDING_MODEL", "bge-m3:latest")
+    # Different models for different tasks (quality vs speed tradeoff)
+    kb_llm_model: str = Field(default="gpt-oss-20b", validation_alias="KB_LLM_MODEL")
+    drift_llm_model: str = Field(default="gpt-oss-20b", validation_alias="DRIFT_LLM_MODEL")
+    responder_model: str = Field(default="llama3.1:8b", validation_alias="RESPONDER_MODEL")
 
-        # Embedding dimension (auto-detected from model name, or override via EMBEDDING_DIM)
-        # bge-m3:latest = 1024, nomic-embed-text:latest = 768
-        self.embedding_dim = _get_env_int("EMBEDDING_DIM", self._default_embedding_dim())
+    embedding_model: str = Field(default="bge-m3:latest", validation_alias="EMBEDDING_MODEL")
+    embedding_dim: int = Field(default=1024, validation_alias="EMBEDDING_DIM")
 
-        # --- Agent Behavior ---
-        self.agent_log_prefix = _get_env("AGENT_LOG_PREFIX", "[AI Agent] ")
-        self.default_assignee_team = _get_env("DEFAULT_ASSIGNEE_TEAM", "Helpdesk")
-        self.default_assignee_user = _get_env("DEFAULT_ASSIGNEE_USER", "helpdesk@company.com")
-        self.drift_check_hours = _get_env_int("DRIFT_CHECK_HOURS", 24)
-        self.top_k_matches = _get_env_int("TOP_K_MATCHES", 3)
-        self.similarity_threshold = _get_env_float("SIMILARITY_THRESHOLD", 0.40)
+    # --- Agent Behavior ---
+    agent_log_prefix: str = Field(default="[AI Agent] ", validation_alias="AGENT_LOG_PREFIX")
+    default_assignee_team: str = Field(default="Helpdesk", validation_alias="DEFAULT_ASSIGNEE_TEAM")
+    default_assignee_user: str = Field(default="helpdesk@company.com", validation_alias="DEFAULT_ASSIGNEE_USER")
+    drift_check_hours: int = Field(default=24, validation_alias="DRIFT_CHECK_HOURS")
+    top_k_matches: int = Field(default=3, validation_alias="TOP_K_MATCHES")
+    similarity_threshold: float = Field(default=0.30, validation_alias="SIMILARITY_THRESHOLD")
 
-        # --- Huawei Cloud ---
-        self.huawei_project_id = os.getenv("HUAWEI_PROJECT_ID")
-        self.huawei_region = os.getenv("HUAWEI_REGION")
-        self.functiongraph_app_name = os.getenv("FUNCTIONGRAPH_APP_NAME")
+    # --- Security ---
+    api_keys_raw: str = Field(default="", validation_alias="API_KEYS")
+    rate_limit_requests: int = Field(default=100, validation_alias="RATE_LIMIT_REQUESTS")
+    rate_limit_window: int = Field(default=60, validation_alias="RATE_LIMIT_WINDOW")  # seconds
 
-        # --- App ---
-        self.app_host = _get_env("APP_HOST", "0.0.0.0")
-        self.app_port = _get_env_int("APP_PORT", 8000)
+    # --- Huawei Cloud ---
+    huawei_project_id: Optional[str] = Field(default=None, validation_alias="HUAWEI_PROJECT_ID")
+    huawei_region: Optional[str] = Field(default=None, validation_alias="HUAWEI_REGION")
+
+    functiongraph_app_name: Optional[str] = Field(default=None, validation_alias="FUNCTIONGRAPH_APP_NAME")
+
+    @property
+    def api_keys(self) -> List[str]:
+        """Parse comma-separated API keys."""
+        return _parse_list(self.api_keys_raw)
+
+    # --- App ---
+    app_host: str = Field(default="0.0.0.0", validation_alias="APP_HOST")
+    app_port: int = Field(default=8000, validation_alias="APP_PORT")
 
     @property
     def is_local(self) -> bool:
@@ -122,20 +112,14 @@ class Settings:
     def is_production(self) -> bool:
         return self.environment == "production"
 
-    def get_google_credentials(self) -> dict:
-        """Get Google credentials from file or JSON env var."""
-        import json
-        if self.google_service_account_key_json:
-            return json.loads(self.google_service_account_key_json)
-        if self.google_service_account_key_path:
-            path = Path(self.google_service_account_key_path)
-            if path.exists():
-                return json.loads(path.read_text())
-        raise ValueError("Google credentials not found. Set GOOGLE_SERVICE_ACCOUNT_KEY_PATH or GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
-
-    def _default_embedding_dim(self) -> int:
-        """Auto-detect embedding dimension from model name."""
-        model = self.embedding_model.lower()
+    @field_validator("embedding_dim", mode="before")
+    @classmethod
+    def _default_embedding_dim(cls, v: Optional[int], info) -> int:
+        """Auto-detect embedding dimension from model name if not explicitly set."""
+        if v is not None and v > 0:
+            return v
+        # Get embedding_model from data if available
+        model = getattr(info, "data", {}).get("embedding_model", "bge-m3:latest").lower()
         if "bge-m3" in model:
             return 1024
         if "nomic-embed-text" in model:
@@ -146,8 +130,17 @@ class Settings:
             return 3072
         if "text-embedding-3-small" in model or "text-embedding-ada-002" in model:
             return 1536
-        # Default to 768 for unknown models
-        return 768
+        return 1024  # Default to bge-m3 dimension
+
+    def get_google_credentials(self) -> dict:
+        """Get Google credentials from file or JSON env var."""
+        if self.google_service_account_key_json:
+            return json.loads(self.google_service_account_key_json)
+        if self.google_service_account_key_path:
+            path = Path(self.google_service_account_key_path)
+            if path.exists():
+                return json.loads(path.read_text())
+        raise ValueError("Google credentials not found. Set GOOGLE_SERVICE_ACCOUNT_KEY_PATH or GOOGLE_SERVICE_ACCOUNT_KEY_JSON")
 
 
 @lru_cache

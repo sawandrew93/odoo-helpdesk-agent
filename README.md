@@ -5,24 +5,56 @@ AI-powered automation for Odoo Helpdesk tickets:
 - **Auto-Response**: Rich HTML log notes with suggested solutions
 - **Smart Routing**: Auto-assign to teams/users based on KB category (with leave-aware fallback)
 - **Drift Detection**: Compare AI suggestions vs human replies, suggest KB updates
+- **Tool Calling Framework**: Structured tool registry with permissions, approval workflows, and audit logging (Phase 3)
+- **Skills Architecture**: Reusable workflow instructions (SKILL.md) with dynamic loading and selection (Phase 4)
 
 ## Architecture
 
 ```
-┌─────────────┐     Polling (60s)     ┌──────────────────┐
-│   Odoo      │ ──────────────────►  │  Starlette API   │
-│  (SaaS v20) │   helpdesk.ticket    │  (port 8000)     │
-└─────────────┘                       └────────┬─────────┘
-       ▲                                       │
-       │            Odoo JSON-RPC              │
-       └───────────────────────────────────────┘
-              ▲                    ▲
-              │                    │
-       ┌──────┴──────┐      ┌──────┴──────┐
-       │ PostgreSQL  │      │   Ollama    │
-       │ + pgvector  │      │  (embeddings │
-       └─────────────┘      │   + LLM)    │
-                            └─────────────┘
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                            EXTERNAL INTERFACES                               │
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
+│  │   Odoo      │  │  Webhook    │  │  REST API   │  │  AG-UI / MCP     │  │
+│  │  (SaaS v20) │  │  (future)   │  │  (FastAPI)  │  │  (planned)       │  │
+│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
+└─────────┼────────────────┼────────────────┼─────────────────┼────────────┘
+          │                │                │                 │
+          ▼                ▼                ▼                 ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           FASTAPI APPLICATION                                │
+│  ┌─────────────────┐  ┌─────────────────┐  ┌────────────────────────────┐  │
+│  │  Auth & Rate    │  │  Tool Registry  │  │  Pipeline Orchestrator     │  │
+│  │  Limiting       │  │  (13 tools)     │  │  (10 pluggable steps +     │  │
+│  └────────┬────────┘  └────────┬────────┘  │  skills injection)         │  │
+│           │                    │                          │                 │
+│           ▼                    ▼                          ▼                 │
+│  ┌─────────────────────────────────────────────────────────────────────┐  │
+│  │                    TOOL EXECUTION ENGINE                             │  │
+│  │  ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌──────────────┐  │  │
+│  │  │Validate │ │Permiss. │ │ Approve │ │ Execute │ │ Audit Log    │  │  │
+│  │  │Params   │ │ Check   │ │ Workflow│ │ Tool    │ │ (immutable)  │  │  │
+│  │  └─────────┘ └─────────┘ └─────────┘ └─────────┘ └──────────────┘  │  │
+│  └─────────────────────────────────────────────────────────────────────┘  │
+│           │                          │                                       │
+│           ▼                          ▼                                       │
+│  ┌─────────────────────────────────────────────────────────────────────┐  │
+│  │                    SKILLS INJECTION LAYER                            │  │
+│  │  ┌─────────────────┐ ┌─────────────────┐ ┌──────────────────────┐  │  │
+│  │  │ Skill Loader    │ │ Skill Injector  │ │ Active Skill Context │  │  │
+│  │  │ (dynamic load   │ │ (inject into    │ │ (category, tags,     │  │  │
+│  │  │  from skills/   │ │  LLM prompts)   │ │  system, issue_type) │  │  │
+│  │  └─────────────────┘ └─────────────────┘ └──────────────────────┘  │  │
+│  └─────────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────────┘
+          │                    │                          │
+          ▼                    ▼                          ▼
+┌──────────────────┐ ┌──────────────────┐ ┌──────────────────────────────┐
+│   PostgreSQL     │ │   Ollama         │ │   Odoo Helpdesk              │
+│   + pgvector     │ │   (embeddings    │ │   (JSON-RPC /json/2)         │
+│   (KB, Audit,    │ │    + LLM)        │ │   • get_ticket               │
+│    Approvals,    │ │                  │ │   • assign_ticket            │
+│    Processed)    │ │  Models:         │ │   • add_log_note             │
+└──────────────────┘ └──────────────────┘ └──────────────────────────────┘
 ```
 
 **Zero Data Egress**: All ML runs on your Ollama server (embeddings + LLM). No data leaves your network.
@@ -119,7 +151,17 @@ New Ticket Created in Odoo
         │
         ▼
 ┌─────────────────────────────────────────┐
-│  3. Generate Log Note                   │
+│  3. Classify Ticket (Phase 2)           │
+│     - Category: 9 SAP S/4 modules       │
+│     - Priority: Critical/High/Med/Low   │
+│     - Missing info detection            │
+│     - Entity extraction (error codes,   │
+│       tcodes, modules, versions)        │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  4. Generate Log Note                   │
 │     If matches: generate_log_note()     │
 │       - Shows best match + confidence   │
 │       - Root cause, solution steps      │
@@ -131,40 +173,54 @@ New Ticket Created in Odoo
         │
         ▼
 ┌─────────────────────────────────────────┐
-│  4. Post Log Note to Odoo               │
-│     odoo.add_log_note(ticket_id, body)  │
-│     As internal note (comment)          │
+│  5. Evaluate Response Quality (Phase 2) │
+│     - 7 dimensions: accuracy, relevance,│
+│       completeness, clarity, evidence,  │
+│       safety, tone                      │
+│     - Heuristic or LLM-as-judge         │
+│     - Escalation trigger if low quality │
 └─────────────────────────────────────────┘
         │
         ▼
 ┌─────────────────────────────────────────┐
-│  5. Assign Ticket (Leave-Aware)         │
-│     route_ticket() → category →         │
-│     ROUTING_RULES[category]             │
-│     resolve_assignee_ids():             │
+│  6. Post Log Note to Odoo (Phase 3)     │
+│     Tool: add_log_note                  │
+│     - Requires approval for write ops   │
+│     - Audit logged                      │
+└─────────────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────┐
+│  7. Assign Ticket (Leave-Aware)         │
+│     Tool: assign_ticket                 │
+│     - Requires approval                 │
+│     - route_ticket() → category →       │
+│       ROUTING_RULES[category]           │
+│     - resolve_assignee_ids():           │
 │       1. Try PRIMARY                    │
 │       2. If on leave → BACKUP           │
 │       3. If on leave → HOLIDAY          │
 │       4. Fallback to PRIMARY            │
-│     odoo.assign_ticket()                │
 └─────────────────────────────────────────┘
         │
         ▼
 ┌─────────────────────────────────────────┐
-│  6. Track in processed_tickets          │
-│     (idempotency for re-processing)     │
+│  8. Track Processed (Idempotency)       │
 └─────────────────────────────────────────┘
 ```
 
-### Embedding Pipeline
+## Phase Status
 
-| Stage | Model | Input | Output |
-|-------|-------|-------|--------|
-| **KB Import** | `bge-m3:latest` | `title + problem + solution + root_cause` | 1024-dim vector → stored in `kb_entries.embedding` |
-| **Ticket Search** | `bge-m3:latest` | `ticket.name + "\n" + ticket.description` | 1024-dim vector → used for pgvector search |
-| **Normalization** | Automatic | Raw vector | L2-normalized (unit vector) for cosine similarity |
-
----
+| Phase | Status | Description |
+|-------|--------|-------------|
+| **Phase 1** | ✅ Complete | Security hardening, FastAPI migration, config fixes, script consolidation |
+| **Phase 2** | ✅ Complete | Pluggable pipeline (10 steps), ticket classification, response evaluation, hybrid search |
+| **Phase 3** | ✅ Complete | Tool calling framework: 13 tools, permissions, approval workflow, audit logging |
+| **Phase 4** | ✅ Complete | Skills architecture: 9 skills, dynamic loader, SKILL.md format, LLM injection |
+| **Phase 5** | 📋 Planned | Memory system, multi-agent evaluation |
+| **Phase 6** | 📋 Planned | AG-UI/MCP/OpenBot integration |
+| **Phase 5** | 📋 Planned | Memory system, multi-agent evaluation |
+| **Phase 6** | 📋 Planned | AG-UI/MCP/OpenBot integration |
 
 ## Quick Start (Local)
 
@@ -172,8 +228,8 @@ New Ticket Created in Odoo
 # 1. Clone and enter
 cd odoo-helpdesk-agent
 
-# 2. Start infrastructure (PostgreSQL + pgvector)
-cd docker && docker compose up -d postgres
+# 2. Start infrastructure (PostgreSQL + pgvector + Redis)
+cd docker && docker compose up -d
 
 # 3. Set up Python environment
 cd ..
@@ -183,614 +239,370 @@ pip install -r requirements.txt
 
 # 4. Configure environment
 cp .env.example .env
-# Edit .env with your credentials (see below)
+# Edit .env with your credentials
 
 # 5. Ensure Ollama server has required models
 # On your Ollama server:
 #   ollama pull bge-m3:latest             # embeddings (1024-dim)
 #   ollama pull gpt-oss:20b               # KB extraction (quality)
-#   ollama pull llama3.1:8b               # Log notes (speed)
+#   ollama pull llama3.1:8b               # Responder (speed)
 
-# 6. Create tickets_raw.csv with your ticket export
-# (see CSV Format below)
+# 6. Initialize database tables
+python -c "from app.database import init_db; init_db()"
 
-# 7. Extract KB from tickets (unified script)
-#    Uses KB_LLM_MODEL (gpt-oss:20b) for quality extraction
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 10
-
-# 8. Full extraction (resume supported)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets
-
-# 9. Start API server (keeps running)
+# 7. Start API server
 python run_app.py
 
-# 10. Test processing / search (server must be running)
-curl -X POST http://localhost:8000/tickets/9/process
-curl "http://localhost:8000/kb/search?q=wbs+element"
+# 8. Test
+curl http://localhost:8000/health
+curl -H "X-API-Key: test" http://localhost:8000/odoo/test
 ```
 
----
-
-## Neon DB Setup (Production)
-
-### Prerequisites in Neon Console
-
-1. **Create project** at https://console.neon.tech
-2. **Enable pgvector** in Neon SQL Editor:
-   ```sql
-   CREATE EXTENSION IF NOT EXISTS vector;
-   ```
-3. **Get connection string** from Neon dashboard:
-   ```
-   postgresql+psycopg2://user:pass@ep-xxx.region.aws.neon.tech/dbname?sslmode=require
-   ```
-
-### Configure .env for Neon
+## Configuration (.env)
 
 ```bash
-# .env
-DATABASE_URL=postgresql+psycopg2://user:pass@ep-xxx.region.aws.neon.tech/dbname?sslmode=require
+# --- Odoo ---
+ODOO_URL=https://your-company.odoo.com
+ODOO_DB=your-company
+ODOO_API_KEY=your_api_key_here
+
+# --- PostgreSQL + pgvector ---
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
 VECTOR_BACKEND=pgvector
+
+# --- Ollama ---
+OLLAMA_HOST=http://localhost:11434
+KB_LLM_MODEL=gpt-oss:20b        # Quality extraction
+RESPONDER_MODEL=llama3.1:8b     # Fast response
+EMBEDDING_MODEL=bge-m3:latest   # 1024-dim embeddings
+
+# --- Agent Behavior ---
+SIMILARITY_THRESHOLD=0.60       # Minimum cosine similarity for KB match
+TOP_K_MATCHES=3
+
+# --- Security ---
+API_KEYS=key1,key2,key3         # Comma-separated API keys (required in prod)
+RATE_LIMIT_REQUESTS=100         # Per window
+RATE_LIMIT_WINDOW=60            # Seconds
 ```
 
-### Initialize Tables in Neon
+## API Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/health` | Health check (DB, Vector DB, Poller) |
+| POST | `/webhook/ticket` | Receive Odoo webhook |
+| POST | `/tickets/{id}/process` | Manually process ticket |
+| POST | `/tickets/batch-process` | Process multiple tickets |
+| GET | `/kb/search?q=...` | Semantic KB search |
+| POST | `/kb/sync` | Sync KB from Google Sheets |
+| POST | `/drift/check` | Trigger drift detection |
+| GET | `/drift/suggestions` | Get pending drift suggestions |
+| GET | `/poller/status` | Poller statistics |
+| GET | `/odoo/test` | Test Odoo connection |
+
+## Tool Calling (Phase 3)
+
+The agent now has **13 structured tools** with full governance:
+
+### Odoo Tools
+| Tool | Category | Approval | Description |
+|------|----------|----------|-------------|
+| `get_ticket` | Read | No | Fetch full ticket details |
+| `search_kb` | Read | No | Semantic KB search |
+| `search_similar_tickets` | Read | No | Search historical Odoo tickets |
+| `get_user_id` | Read | No | Lookup user by email |
+| `get_team_id` | Read | No | Lookup team by name |
+| `add_log_note` | Write | **Yes** | Post internal log note |
+| `assign_ticket` | Write | **Yes** | Assign ticket to user/team |
+| `update_ticket_status` | Write | **Yes** | Change ticket stage |
+| `update_ticket_priority` | Write | **Yes** | Change priority (1-4) |
+| `create_ticket_activity` | Write | **Yes** | Create follow-up activity |
+| `escalate_ticket` | Admin | **Yes** | Escalate with reason |
+
+### KB Tools
+| Tool | Category | Approval | Description |
+|------|----------|----------|-------------|
+| `create_kb_entry` | Write | No | Create KB entry from resolution |
+| `update_kb_entry` | Write | No | Update existing KB entry |
+
+### Tool Governance
+- **Validation**: JSON Schema parameter validation with sanitization
+- **Permissions**: Role-based (Admin, Senior, Agent, Team Lead, Viewer, System)
+- **Approval**: Human-in-the-loop for all write operations
+- **Audit**: Immutable log of every tool execution (call_id, params, result, timing)
+
+## Skills Setup & Testing (Phase 4)
+
+### Skill Setup
+
+Skills auto-discover on startup. No configuration needed:
 
 ```bash
-# Run once to create tables
-/home/andrew/odoo-helpdesk-agent/venv/bin/python -c "from app.database import init_db; init_db()"
-
-# Verify
-psql "your-neon-connection-string" -c "\d kb_entries"
-# Should show: embedding vector(1024)
-```
-
-### Migrate Existing KB to Neon (Optional)
-
-```bash
-# Export from local
-/home/andrew/odoo-helpdesk-agent/venv/bin/python -c "
-from app.database import session_maker, KBEntry
-import json
-with session_maker() as s:
-    rows = s.query(KBEntry).all()
-data = [{'id':r.id,'title':r.title,'problem':r.problem,'solution':r.solution,
-         'category':r.category,'tags':list(r.tags) if r.tags else[],
-         'assigned_team':r.assigned_team,'assigned_user':r.assigned_user,
-         'status':r.status,'source_url':r.source_url,
-         'source_row_id':r.source_row_id,
-         'created_at':r.created_at.isoformat() if r.created_at else'',
-         'updated_at':r.updated_at.isoformat() if r.updated_at else''} for r in rows]
-with open('kb_export.json','w') as f: json.dump(data,f,indent=2)
+# Skills load automatically from skills/ directory
+cd /home/andrew/odoo-helpdesk-agent
+python -c "
+from app.skills import get_skill_loader
+loader = get_skill_loader()
+print(f'Loaded {len(loader._skills)} skills')
+print(f'Skills: {list(loader._skills.keys())}')
 "
-
-# Point .env to Neon, then import
-/home/andrew/odoo-helpdesk-agent/venv/bin/python scripts/import_kb.py kb_export.json
 ```
 
+### Skill Testing
+
+Test skill selection for different ticket contexts:
+
+```bash
+python -c "
+from app.skills import get_skill_loader
+
+loader = get_skill_loader()
+
+# Test SAP B1 ticket context
+skills = loader.get_skills_for_context({
+    'category': 'sap_b1',
+    'tags': ['sap', 'b1'],
+    'system': 'SAP Business One'
+})
+print('SAP B1 skills:', [s.metadata.name for s in skills])
+
+# Test network ticket context
+skills = loader.get_skills_for_context({
+    'category': 'network',
+    'tags': ['network', 'connectivity'],
+    'issue_type': 'connectivity'
+})
+print('Network skills:', [s.metadata.name for s in skills])
+
+# Test HANA ticket context
+skills = loader.get_skills_for_context({
+    'category': 'hana',
+    'tags': ['hana', 'database']
+})
+print('HANA skills:', [s.metadata.name for s in skills])
+
+# Test Windows ticket context
+skills = loader.get_skills_for_context({
+    'category': 'windows',
+    'tags': ['windows', 'server']
+})
+print('Windows skills:', [s.metadata.name for s in skills])
+")
+```
+
+### Creating a New Skill
+
+1. Create directory:
+```bash
+mkdir -p skills/my-skill
+```
+
+2. Create `skills/my-skill/SKILL.md`:
+```markdown
+---
+name: my-skill
+version: 1.0.0
+description: My custom skill
+trigger:
+  - always
+priority: 50
+tools:
+  - search_kb
+required_permissions:
+  - read
 ---
 
-## Configuration (.env)
+# My Skill
 
-```bash
-# --- Odoo (SaaS v20) ---
-ODOO_URL=https://your-company.odoo.com
-ODOO_DB=your-company
-ODOO_API_KEY=your_api_key_here
-ODOO_API_USER_LOGIN=ai-agent@company.com  # Optional: for attributing log notes
+## Purpose
+What this skill does.
 
-# --- Polling ---
-POLLING_ENABLED=true
-POLLING_INTERVAL_SECONDS=60
-POLLING_BATCH_SIZE=50
-
-# --- Database ---
-# Local: postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
-# Neon:  postgresql+psycopg2://user:pass@ep-xxx.neon.tech/db?sslmode=require
-DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
-
-# --- Vector Search ---
-VECTOR_BACKEND=pgvector
-
-# --- Ollama Models (Different models for different tasks) ---
-OLLAMA_HOST=http://your-ollama-server:11434
-OLLAMA_API_KEY=your_ollama_bearer_token  # If Caddy-secured
-
-# Quality-focused (batch): KB extraction, drift detection
-KB_LLM_MODEL=gpt-oss:20b
-DRIFT_LLM_MODEL=gpt-oss:20b
-
-# Speed-focused (real-time): Log note generation
-RESPONDER_MODEL=llama3.1:8b
-
-# Embeddings
-EMBEDDING_MODEL=bge-m3:latest
-EMBEDDING_DIM=1024  # Auto-detected for bge-m3
-
-# Timeouts
-LLM_TIMEOUT_SECONDS=600  # For slower models like gpt-oss:20b
-
-# --- Agent Behavior ---
-SIMILARITY_THRESHOLD=0.30  # 0.25-0.40 for broader matching
-TOP_K_MATCHES=3
-
-# --- App ---
-APP_HOST=0.0.0.0
-APP_PORT=8000
-LOG_LEVEL=INFO
-ENVIRONMENT=local
+## Workflow
+Step-by-step procedures.
 ```
 
+3. Restart the application (skills auto-discover on startup).
+
+### Example: Calling a Tool via API
+```bash
+# Search KB (no approval needed)
+curl -H "X-API-Key: test" "http://localhost:8000/kb/search?q=wbs+element&top_k=3&threshold=0.60"
+
+# Add log note (requires approval workflow)
+# 1. Request approval
+curl -X POST -H "X-API-Key: test" http://localhost:8000/tools/approval \
+  -d '{"tool_name": "add_log_note", "parameters": {"ticket_id": 123, "body": "<p>Solution...</p>"}}'
+
+# 2. Approve (by reviewer)
+curl -X POST -H "X-API-Key: test" http://localhost:8000/tools/approval/{approval_id}/approve \
+  -d '{"reviewer": "lead@company.com", "reason": "Verified solution"}'
+
+# 3. Tool executes automatically after approval
+```
+
+## Skills Architecture (Phase 4)
+
+The agent now supports **reusable skills** — self-contained workflow instructions that can be dynamically loaded and selected based on ticket context.
+
+### Skill Format (SKILL.md)
+
+Each skill lives in `skills/<skill-name>/SKILL.md` with frontmatter and markdown sections:
+
+```markdown
+---
+name: skill-name
+version: 1.0.0
+description: Brief description
+trigger:
+  - category: "sap_b1"
+  - tags: ["sap", "b1"]
+  - condition: "system == 'SAP Business One'"
+priority: 30
+tools:
+  - search_kb
+  - get_ticket
+required_permissions:
+  - read
 ---
 
-## KB Creation Commands (Unified)
+# Skill Name
 
-```bash
-# 1. Raw tickets CSV → KB (LLM extraction + embeddings)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 50
+## Purpose
+What this skill does.
 
-# 2. Resume interrupted extraction
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 500 --resume
+## Workflow
+Step-by-step procedures.
 
-# 3. Structured KB CSV → DB
-python scripts/kb_create.py csv import kb_entries.csv --kind kb
-
-# 4. Google Sheets ↔ DB
-python scripts/kb_create.py google-sheet inspect    # Preview Sheet
-python scripts/kb_create.py google-sheet sync       # Sheet → DB
-python scripts/kb_create.py google-sheet export     # DB → Sheet
-
-# 5. Dry-run (no DB writes)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --dry-run
+## Tool Usage
+Which tools this skill uses.
 ```
 
-### Google Sheets Setup
-
-1. Create Google Service Account → download JSON key
-2. Save to `./secrets/google-sa-key.json`
-3. Share Sheet with service account email (Viewer)
-4. Set in `.env`:
-   ```bash
-   GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit
-   GOOGLE_SERVICE_ACCOUNT_KEY_PATH=./secrets/google-sa-key.json
-   ```
-
----
-
-## CSV Format (tickets_raw.csv)
-
-Required columns:
-```csv
-Ticket Number,Ticket Name,Customer,Assignee,Team,Description,Log Notes
-08199,"Reversal and Reposting...","Customer Name","Assignee Name","Team Name","Description...","Log Notes..."
-```
-
----
-
-## API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | Health check (DB, Vector DB, Poller) |
-| POST | `/tickets/{id}/process` | Manually process a ticket |
-| POST | `/tickets/batch-process` | Process multiple tickets |
-| POST | `/kb/sync` | Sync KB from Google Sheets |
-| GET | `/kb/search?q=...` | Semantic search KB |
-| POST | `/drift/check` | Trigger drift detection |
-| GET | `/drift/suggestions` | Get pending drift suggestions |
-| GET | `/poller/status` | Poller statistics |
-| GET | `/odoo/test` | Test Odoo connection |
-| GET | `/odoo/poll-test` | Test polling fetch |
-
----
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running |
-| `model not found` | `ollama pull bge-m3:latest` / `ollama pull gpt-oss:20b` |
-| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.30) |
-| Ticket not assigned | Check `ROUTING_RULES` category mapping |
-| DB connection failed | Ensure PostgreSQL + pgvector running; check `DATABASE_URL` |
-| Embedding dimension mismatch | `ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` |
-| Neon table not found | Run `CREATE EXTENSION IF NOT EXISTS vector;` in Neon SQL Editor |
-
----
-
-## License
-
-MIT
-
-## Configuration (.env)
-
-```bash
-# --- Odoo (SaaS v20) ---
-ODOO_URL=https://your-company.odoo.com
-ODOO_DB=your-company
-ODOO_API_KEY=your_api_key_here
-
-# --- Polling ---
-POLLING_ENABLED=true
-POLLING_INTERVAL_SECONDS=60
-POLLING_BATCH_SIZE=50
-
-# --- Database ---
-DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/odoo_agent
-
-# --- Vector Search ---
-VECTOR_BACKEND=pgvector
-QDRANT_URL=http://localhost:6333
-
-# --- Ollama (Remote) ---
-OLLAMA_HOST=http://192.168.46.240:11434
-OLLAMA_MODEL=llama3.1:latest
-EMBEDDING_MODEL=bge-m3:latest
-
-# --- Google Sheets (Optional KB Source) ---
-GOOGLE_SHEETS_URL=https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit
-GOOGLE_SERVICE_ACCOUNT_KEY_PATH=./secrets/google-sa-key.json
-
-# --- Embedding model & vector dimension (important) ---
-# EMBEDDING_MODEL=bge-m3:latest  -> 1024-dim vectors
-# EMBEDDING_MODEL=nomic-embed-text:latest  -> 768-dim vectors
-# Pick ONE and keep it consistent. Your kb_entries.embedding column must match:
-#   ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);  -- for bge-m3
-#   ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(768);   -- for nomic-embed-text
-
-# --- Agent Behavior ---
-AGENT_LOG_PREFIX="[AI Agent] "
-DEFAULT_ASSIGNEE_TEAM=Customer Care
-DEFAULT_ASSIGNEE_USER=helpdesk@your-company.com
-SIMILARITY_THRESHOLD=0.30
-TOP_K_MATCHES=3
-
-# --- App ---
-APP_HOST=0.0.0.0
-APP_PORT=8000
-LOG_LEVEL=INFO
-ENVIRONMENT=local
-```
-
-### Key Settings:
-- **OLLAMA_HOST**: Your remote Ollama server (default: http://192.168.46.240:11434)
-- **EMBEDDING_MODEL**: Must be pre-loaded on Ollama server (`bge-m3:latest` recommended, 1024-dim; or `nomic-embed-text:latest`, 768-dim)
-- **OLLAMA_MODEL**: LLM for KB extraction (`llama3.1:latest` recommended)
-- **SIMILARITY_THRESHOLD**: Lower = more matches (0.25-0.35 for broader matching)
-
-## CSV Format (tickets_raw.csv)
-
-Required columns:
-```csv
-Ticket Number,Ticket Name,Customer,Assignee,Team,Description,Log Notes
-08199,"Reversal and Reposting...","PMG ASIA PACIFIC...",Fang Lu,"SAP S/4 Hana...","Description...\nLog Notes..."
-```
-
-**Required columns**: `Ticket Number`, `Ticket Name`, `Description`, `Log Notes`, `Assignee`, `Team`
-
-## KB Extraction Pipeline
-
-```bash
-# 1. Test with 10 tickets
-python scripts/csv_to_kb.py --limit 10
-
-# 2. Review draft
-cat kb_output/kb_draft_*.json | jq .
-
-# 3. Resume if interrupted
-python scripts/csv_to_kb.py --resume --limit 100
-
-# 4. Full run
-python scripts/csv_to_kb.py
-
-# 5. Import to DB
-cp kb_output/kb_draft_*.json kb_output/kb_final_*.json
-python scripts/import_kb.py kb_output/kb_final_*.json
-```
-
-### Features:
-- **Resume Support**: `--resume` skips already processed tickets
-- **Progress Tracking**: Saves progress after each ticket
-- **Deduplication**: Groups similar tickets by problem hash
-- **LLM Extraction**: Uses Ollama (configurable: `KB_LLM_MODEL` for quality, `RESPONDER_MODEL` for speed)
-- **Embeddings**: Uses Ollama (`bge-m3:latest` 1024-dim or `nomic-embed-text:latest` 768-dim) - zero data egress
-
-## KB Data Flow Quick Reference
-
-### Data Sources → Knowledge Base (PostgreSQL + pgvector)
-
-| Source | Command | Direction | Use Case |
-|--------|---------|-----------|----------|
-| **Raw Tickets CSV** | `kb_create.py csv import tickets_raw.csv --kind tickets` | CSV → DB | Initial KB build from Odoo export |
-| **Structured KB CSV** | `kb_create.py csv import kb_entries.csv --kind kb` | CSV → DB | Bulk import curated KB entries |
-| **Google Sheets** | `kb_create.py google-sheet sync` | Sheets → DB | Team-maintained KB in Sheets |
-| **Database** | `kb_create.py google-sheet export` | DB → Sheets | Backup / share with non-tech users |
-
-### Google Sheets ↔ Database (Bidirectional)
-
-```bash
-# 1. Setup: Create service account, share Sheet, set GOOGLE_SHEETS_URL in .env
-
-# 2. Preview Sheet data (no DB writes)
-python scripts/kb_create.py google-sheet inspect
-
-# 3. Import from Google Sheets → Database
-python scripts/kb_create.py google-sheet sync --dry-run   # Preview
-python scripts/kb_create.py google-sheet sync              # Execute
-
-# 4. Export from Database → Google Sheets (for review/editing)
-python scripts/kb_create.py google-sheet export
-
-# 5. Team edits in Google Sheets → Re-import
-python scripts/kb_create.py google-sheet sync
-```
-
-### Raw Tickets CSV → KB (LLM Extraction)
-
-```bash
-# Test with 5 tickets (dry-run: no DB, no embeddings)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 5 --dry-run
-
-# Extract with quality model (gpt-oss-20b via KB_LLM_MODEL)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 50
-
-# Resume if interrupted
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 500 --resume
-
-# Full run (all ~16k tickets)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets
-```
-
-### Structured KB CSV → Database
-
-```bash
-# Preview
-python scripts/kb_create.py csv import kb_entries.csv --kind kb --dry-run
-
-# Import (idempotent upsert)
-python scripts/kb_create.py csv import kb_entries.csv --kind kb
-
-# With reset (truncate first)
-python scripts/kb_create.py csv import kb_entries.csv --kind kb --reset
-```
-
-### Model Configuration (Quality vs Speed)
-
-| Task | Env Var | Recommended Model | Speed |
-|------|---------|-------------------|-------|
-| **KB Extraction** (batch) | `KB_LLM_MODEL` | `gpt-oss-20b`, `llama3.3:70b` | Slow OK |
-| **Drift Detection** (batch) | `DRIFT_LLM_MODEL` | `gpt-oss-20b`, `llama3.3:70b` | Slow OK |
-| **Log Notes** (real-time) | `RESPONDER_MODEL` | `llama3.1:8b`, `qwen2.5:7b` | Fast needed |
-| **Embeddings** | `EMBEDDING_MODEL` | `bge-m3:latest` (1024-dim) | Fast |
-
-```bash
-# Pull models on Ollama server
-ollama pull bge-m3:latest             # Embeddings (1024-dim)
-ollama pull gpt-oss-20b               # KB extraction (quality)
-ollama pull llama3.1:8b               # Responder (speed)
-```
-
-## KB Creation — Google Sheets or CSV (unified)
-
-`scripts/kb_create.py` merges the best of this repo and the `agy_agent` GitHub version into a single KB creation entry point. It supports two sources: **Google Sheets** and **CSV**, and can generate embeddings via **Ollama or any OpenAI-compatible LLM API**.
-
-```bash
-# 1. See what data is in your KB Google Sheet (columns + preview, no DB writes)
-python scripts/kb_create.py google-sheet inspect
-
-# 2. Update KB from Google Sheet (fetch rows -> embed -> upsert)
-python scripts/kb_create.py google-sheet sync
-
-# 3a. Import a structured KB CSV (columns: id,title,problem,solution,category,tags,...)
-python scripts/kb_create.py csv import kb_entries.csv --kind kb
-
-# 3b. Extract KB from a raw tickets CSV via LLM, then import
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --limit 20
-
-# Preview without writing to the DB (useful before you have a DB/Ollama running)
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --dry-run
-python scripts/kb_create.py google-sheet sync --dry-run
-```
-
-### Google Sheets setup (required for `google-sheet inspect|sync`)
-Your `.env` already defines `GOOGLE_SHEETS_URL` and `GOOGLE_SERVICE_ACCOUNT_KEY_PATH`, but the sheet and credentials must be provisioned first:
-
-1. Create a Google service account in the Google Cloud Console and download its JSON key.
-2. Save it to `./secrets/google-sa-key.json` (or set `GOOGLE_SERVICE_ACCOUNT_KEY_JSON`).
-3. Share your Google Sheet with the service account email (Viewer access).
-4. Set `GOOGLE_SHEETS_URL` in `.env` to your sheet URL.
-5. Expected Sheet columns: `id, title, problem, solution, category, tags, assigned_team, assigned_user, status, source_url, root_cause, risk_level, compliance_notes, prerequisites, confidence_score`.
-
-### LLM provider (for `csv import --kind tickets`)
-Set `LLM_PROVIDER=ollama` (default) or `LLM_PROVIDER=openai`, plus `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_CHAT_MODEL`, and `EMBEDDING_MODEL`. This matches the multi-provider support in the `agy_agent` repo (Ollama, OpenAI, vLLM, LiteLLM, OpenRouter, Groq).
-
-**Embedding dimensions:** `bge-m3:latest` produces 1024-dim vectors; `nomic-embed-text:latest` produces 768-dim. Your `kb_entries.embedding` column must match the model you choose (`ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` for bge-m3).
-
-The legacy `scripts/csv_to_kb.py` + `scripts/import_kb.py` two-step flow still works unchanged; `kb_create.py` is the unified replacement going forward.
-
-## API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | Health check (DB, Vector DB, Poller) |
-| POST | `/tickets/{id}/process` | Manually process a ticket |
-| POST | `/tickets/batch-process` | Process multiple tickets |
-| POST | `/kb/sync` | Sync KB from Google Sheets |
-| GET | `/kb/search?q=...` | Semantic search KB |
-| POST | `/drift/check` | Trigger drift detection |
-| GET | `/drift/suggestions` | Get pending drift suggestions |
-| GET | `/poller/status` | Poller statistics |
-| GET | `/odoo/test` | Test Odoo connection |
-| GET | `/odoo/poll-test` | Test polling fetch |
-
-## KB Search Test
-
-```bash
-curl "http://localhost:8000/kb/search?q=wbs+element&top_k=3&threshold=0.25"
-```
-
-## Processing Pipeline
-
-```
-New Ticket Created
-       │
-       ▼
-Polling (60s) ──────► Fetch new/updated tickets
-       │
-       ▼
-Search KB ─────────► Semantic search (pgvector)
-       │
-       ▼
-Generate Log Note ──► HTML with solution, root cause, internal notes, customer draft
-       │
-       ▼
-Assign Team/User ───► Based on KB category or ticket tags
-       │
-       ▼
-Track in DB ────────► Idempotency via processed_tickets table
-```
-
-## Assignment Routing
-
-Edit `app/agent/router.py`:
+### Skill Loading & Selection
+
+Skills are loaded dynamically at startup and selected based on ticket context:
+
+| Skill | Trigger | Priority | Tools |
+|-------|---------|----------|-------|
+| `triage` | Always | 10 | `search_kb`, `get_ticket` |
+| `kb-research` | Always | 20 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `sap-b1-troubleshooting` | Category `sap_b1` | 30 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `hana-troubleshooting` | Category `hana` | 30 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `linux-troubleshooting` | Category `linux` | 30 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `windows-troubleshooting` | Category `windows` | 30 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `network-troubleshooting` | Category `network` | 30 | `search_kb`, `search_similar_tickets`, `get_ticket` |
+| `incident-escalation` | Conditions (SLA breach, 3+ attempts) | 90 | `escalate_ticket`, `create_ticket_activity`, `assign_ticket`, `add_log_note` |
+| `resolution-quality` | Always | 50 | `search_kb`, `get_ticket` |
+
+### Skill Selection Example
+
+For a ticket with category `sap_b1` and tags `["sap", "b1"]`:
+- **Always-run skills**: `triage`, `kb-research`, `resolution-quality`
+- **Category match**: `sap-b1-troubleshooting`
+- **Total active skills**: 4 (executed in priority order: 10, 20, 30, 50)
+
+For a network connectivity ticket:
+- **Always-run skills**: `triage`, `kb-research`, `resolution-quality`
+- **Category match**: `network-troubleshooting`
+- **Total active skills**: 4
+
+### Skill Injection into LLM
+
+Active skills are formatted into a prompt injected into the LLM system prompt:
 
 ```python
-ROUTING_RULES = {
-    "ap_invoice_reversal": {"team": "Finance/AP", "user": "ap@company.com"},
-    "rpa_automation": {"team": "RPA Team", "user": "rpa@company.com"},
-    "journal_upload_tax": {"team": "Finance/Journal", "user": "journal@company.com"},
-    "user_access_roles": {"team": "User Access", "user": "access@company.com"},
-    "tungsten_csv_integration": {"team": "Integration", "user": "integration@company.com"},
-    "default": {"team": "Customer Care", "user": "helpdesk@company.com"},
-}
+skill_prompt = skill_injector.build_skill_prompt({
+    "category": "sap_b1",
+    "tags": ["sap", "b1"],
+    "system": "SAP Business One"
+})
 ```
 
-## Drift Detection
+This provides the LLM with structured workflow guidance, tool availability, and best practices specific to the ticket type.
 
-```bash
-# Manual trigger
-curl -X POST http://localhost:8000/drift/check
+### Adding New Skills
 
-# View suggestions
-curl http://localhost:8000/drift/suggestions
+1. Create directory: `skills/my-skill/`
+2. Create `SKILL.md` with frontmatter and workflow
+3. Restart application (skills auto-discovered on startup)
 
-# Approve suggestion
-curl -X POST http://localhost:8000/drift/suggestions/1/approve -d '{"reviewer": "john@company.com"}'
-```
+### Skill Design Principles
 
-## Production Deployment (Huawei Cloud)
-
-```bash
-# Build deployment packages
-./scripts/deploy_huawei.sh
-
-# Creates in build_huawei/:
-# - api.zip          → FunctionGraph HTTP function
-# - kb_sync.zip      → FunctionGraph Timer (daily 2 AM)
-# - drift_check.zip  → FunctionGraph Timer (daily 3 AM)
-
-# Deploy to:
-# - FunctionGraph (API + scheduled jobs)
-# - RDS PostgreSQL + pgvector
-# - CCE (Qdrant) or pgvector-only mode
-```
-
-## Security
-
-| Layer | Implementation |
-|-------|----------------|
-| **Data Egress** | Zero - Ollama runs on your network |
-| **PII** | Stripped before embedding |
-| **Auth** | Odoo API key only (no username needed) |
-| **DB** | TLS + pgcrypto for sensitive cols |
-| **Audit** | All searches/imports logged |
-
-## Project Structure
+- **Single Responsibility**: Each skill covers one domain/troubleshooting area
+- **Declarative Triggers**: Define when skill applies via category, tags, conditions
+- **Tool Contracts**: List required tools in frontmatter for validation
+- **Priority Ordering**: Lower number = higher priority (runs first)
+- **Reusability**: Skills are stateless, composable, and reusable across pipelines
 
 ```
 odoo-helpdesk-agent/
 ├── app/
-│   ├── main.py              # Starlette app + routes
-│   ├── config.py            # Settings (no pydantic v2)
+│   ├── main.py              # FastAPI application
+│   ├── config.py            # Pydantic Settings v2
 │   ├── database.py          # SQLAlchemy + pgvector models
-│   ├── odoo_client.py       # JSON-RPC client (Bearer token)
-│   ├── starlette_app.py     # App factory
+│   ├── security.py          # Auth, rate limiting, input sanitization
+│   ├── schemas.py           # Pydantic v2 API models
+│   ├── odoo_client.py       # JSON-RPC client
+│   ├── kb/
+│   │   ├── search.py        # Vector search (pgvector)
+│   │   ├── embeddings.py    # Ollama embeddings
+│   │   ├── hybrid_search.py # BM25 + vector fusion
+│   │   ├── models.py        # KBEntry, KBMatch
+│   │   └── sheets_sync.py   # Google Sheets sync
 │   ├── agent/
-│   │   ├── handler.py       # Ticket processing pipeline
+│   │   ├── pipeline.py      # 10-step pluggable pipeline
+│   │   ├── classifier.py    # Ticket classification (Phase 2)
+│   │   ├── evaluator.py     # Response quality eval (Phase 2)
+│   │   ├── tool_calling.py  # LLM tool integration (Phase 3)
+│   │   ├── handler.py       # Webhook/poller handler
 │   │   ├── responder.py     # HTML log note generation
-│   │   ├── router.py        # Assignment rules
+│   │   ├── router.py        # Assignment routing
 │   │   ├── drift.py         # Drift detection
 │   │   └── poller.py        # Background polling
-│   ├── kb/
-│   │   ├── models.py        # KBEntry, KBMatch
-│   │   ├── embeddings.py    # Ollama embeddings
-│   │   ├── search.py        # pgvector search
-│   │   └── sheets_sync.py   # Google Sheets sync
-│   ├── schemas.py           # Pydantic v1 models
-│   └── pydantic_patch.py    # Compatibility patch
+│   └── tools/               # Tool calling framework (Phase 3)
+│       ├── schema.py        # Tool definitions (13 tools)
+│       ├── executor.py      # Execution engine
+│       ├── permissions.py   # RBAC
+│       ├── approval.py      # Human approval workflow
+│       └── __init__.py
+│   └── skills/              # Skills architecture (Phase 4)
+│       ├── loader.py        # Dynamic skill discovery & loading
+│       ├── injector.py      # Skill context injection into LLM prompts
+│       └── __init__.py
+├── skills/                  # Skill definitions (Phase 4)
+│   ├── triage/SKILL.md
+│   ├── kb-research/SKILL.md
+│   ├── sap-b1-troubleshooting/SKILL.md
+│   ├── hana-troubleshooting/SKILL.md
+│   ├── linux-troubleshooting/SKILL.md
+│   ├── windows-troubleshooting/SKILL.md
+│   ├── network-troubleshooting/SKILL.md
+│   ├── incident-escalation/SKILL.md
+│   └── resolution-quality/SKILL.md
 ├── scripts/
-│   ├── csv_to_kb.py         # CSV → KB extraction (--limit, --resume)
-│   └── import_kb.py         # JSON → pgvector import
-├── docker/
-│   ├── docker-compose.yml   # PostgreSQL + Qdrant
-│   └── init-pgvector.sql    # Schema + HNSW index
-├── run_app.py               # Entry point
-├── requirements.txt         # No ML deps (Ollama only)
-├── .env.example
+│   ├── kb_create.py         # Unified KB creation (CSV + Google Sheets)
+│   ├── kb_llm.py            # Multi-provider LLM client
+│   └── archive/             # Legacy scripts
+├── jobs/                    # CLI entry points
+├── docker/                  # Docker Compose + Dockerfiles
+├── tests/                   # Unit tests (13 passing)
 └── README.md
 ```
 
-## FAQ
+## Deployment
 
-### Do I need to delete/recreate KB after column changes?
-
-**No.** The columns removed (`security_classification`, `compliance_notes`) were never in the database table - they only existed in draft JSON and Google Sheets export. The database schema is unchanged for the columns that matter.
-
-**What changed:**
-- Removed unused columns from code paths (cleaner code)
-- Kept all useful fields in draft JSON: `risk_level`, `confidence_score`, `created_from_tickets`, `root_cause`, `prerequisites`, `source_url`, `status`, timestamps
-- Database table still has: `id, title, problem, solution, category, tags, assigned_team, assigned_user, status, source_url, source_row_id, embedding, created_at, updated_at`
-
-**If you previously used `import_kb.py` with old code:** The new version only writes columns that exist in the table, so it's safe to re-import existing drafts.
-
-### How to reset KB completely (all data stores)
-
-Use this when switching models, changing embedding dimensions, or starting fresh:
-
+### Docker (Local)
 ```bash
-# 1. Clear database tables (KB entries, drift suggestions, processed tickets)
-docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c \
-  "TRUNCATE TABLE kb_entries, kb_suggestions, processed_tickets RESTART IDENTITY CASCADE;"
-
-# 2. Clear progress tracking & draft files
-rm -f kb_output/progress.json kb_output/kb_draft_*.json kb_output/audit_*.log
-
-# 3. Verify empty
-docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c "SELECT count(*) FROM kb_entries;"
-# Should return 0
+cd docker && docker compose up -d
 ```
 
-**Quick one-liner:**
-```bash
-docker exec odoo-agent-postgres psql -U postgres -d odoo_agent -c "TRUNCATE TABLE kb_entries, kb_suggestions, processed_tickets RESTART IDENTITY CASCADE;" && rm -f kb_output/progress.json kb_output/kb_draft_*.json kb_output/audit_*.log
-```
-
-### Alternative: Using kb_create.py --reset flag
-
-```bash
-# Truncates kb_entries only, keeps drift/processed tables
-python scripts/kb_create.py csv import tickets_raw.csv --kind tickets --reset
-```
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| `connection refused` Ollama | Check `OLLAMA_HOST`, ensure `ollama serve` running on remote |
-| `model not found` | `ollama pull bge-m3:latest` (or `nomic-embed-text:latest`) on remote |
-| Low KB matches | Lower `SIMILARITY_THRESHOLD` (try 0.30) |
-| Ticket not assigned | Check `ROUTING_RULES` category mapping |
-| DB connection failed | Ensure PostgreSQL + pgvector running |
-| Embedding dimension mismatch | Run `ALTER TABLE kb_entries ALTER COLUMN embedding TYPE vector(1024);` for bge-m3 |
+### Production (Neon + Ollama)
+1. Provision Neon PostgreSQL with pgvector
+2. Set `DATABASE_URL` to Neon connection string
+3. Run `CREATE EXTENSION IF NOT EXISTS vector;` in Neon SQL Editor
+4. Configure `OLLAMA_HOST` to your Ollama server
+5. Set `API_KEYS` with secure random keys (`openssl rand -hex 32`)
+6. Set `ENVIRONMENT=production`
 
 ## License
 

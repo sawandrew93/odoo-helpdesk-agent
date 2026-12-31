@@ -8,7 +8,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from app.config import settings
-from app.database import KBEntry as DBKBEntry, get_session
+from app.database import KBEntry as DBKBEntry, get_sync_session
 from app.kb.embeddings import embed_text
 from app.kb.models import KBEntry
 from app.kb.search import get_vector_client, VectorBackend
@@ -53,7 +53,7 @@ def row_to_kb_entry(row: dict, row_idx: int) -> Optional[KBEntry]:
 
 def sync_to_pgvector(entries: List[KBEntry]) -> int:
     """Upsert entries to PostgreSQL + pgvector."""
-    with get_session() as session:
+    with get_sync_session() as session:
         count = 0
         for entry in entries:
             embedding = embed_text(entry.full_text)

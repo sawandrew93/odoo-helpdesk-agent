@@ -1,12 +1,12 @@
 # app/database.py
 # Database setup with SQLAlchemy + pgvector (synchronous for Python 3.14 compat)
-# Using legacy declarative style with Column to avoid Python 3.14 typing issues
+# Using sync psycopg2 - FastAPI runs sync DB calls in threadpool
 from contextlib import contextmanager
-from typing import Generator, Optional, List, Dict, Any
+from typing import Generator, Optional
 
 from sqlalchemy import Column, DateTime, Index, Integer, String, Text, Boolean, func, create_engine
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from pgvector.sqlalchemy import Vector
 
 from app.config import settings
@@ -87,9 +87,62 @@ class ProcessedTicket(Base):
     )
 
 
-# Engine and session (synchronous)
-# Convert async URL to sync
-sync_db_url = settings.database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
+class AuditLog(Base):
+    """Immutable audit log for tool executions."""
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    call_id = Column(String(32), nullable=False, index=True)
+    tool_name = Column(String(128), nullable=False, index=True)
+    parameters = Column(JSONB, nullable=False)
+    requested_by = Column(String(256), nullable=False, index=True)
+    status = Column(String(32), nullable=False, index=True)
+    result = Column(JSONB, nullable=True)
+    error = Column(Text, nullable=True)
+    approval_id = Column(String(64), nullable=True, index=True)
+    execution_time_ms = Column(Integer, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("audit_logs_created_at_idx", "created_at"),
+        Index("audit_logs_tool_status_idx", "tool_name", "status"),
+    )
+
+
+class ApprovalRequest(Base):
+    """Approval requests for sensitive tool operations."""
+    __tablename__ = "approval_requests"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    approval_id = Column(String(64), unique=True, nullable=False, index=True)
+    call_id = Column(String(32), nullable=True, index=True)
+    tool_name = Column(String(128), nullable=False, index=True)
+    parameters = Column(JSONB, nullable=False)
+    requested_by = Column(String(256), nullable=False, index=True)
+    status = Column(String(32), default="pending", nullable=False, index=True)
+    reviewed_by = Column(String(256), nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    review_reason = Column(Text, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    request_metadata = Column(JSONB, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("approval_requests_status_created_idx", "status", "created_at"),
+        Index("approval_requests_requested_by_idx", "requested_by"),
+    )
+
+
+# Sync engine and session (for Python 3.14 compatibility)
+sync_db_url = settings.database_url
+if sync_db_url.startswith("postgresql+asyncpg://"):
+    sync_db_url = sync_db_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
+elif not sync_db_url.startswith("postgresql+psycopg2://"):
+    sync_db_url = sync_db_url.replace("postgresql://", "postgresql+psycopg2://")
 
 engine = create_engine(
     sync_db_url,
@@ -108,7 +161,7 @@ def init_db() -> None:
 
 @contextmanager
 def get_session() -> Generator[Session, None, None]:
-    """Dependency for FastAPI routes."""
+    """Dependency for FastAPI routes (runs in threadpool)."""
     session = session_maker()
     try:
         yield session
@@ -122,3 +175,9 @@ def get_session() -> Generator[Session, None, None]:
 
 def close_db() -> None:
     engine.dispose()
+
+
+# Backward compatibility aliases
+get_sync_session = get_session
+sync_engine = engine
+sync_session_maker = session_maker

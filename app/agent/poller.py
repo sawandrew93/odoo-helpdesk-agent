@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from app.config import settings
-from app.database import ProcessedTicket, get_session
+from app.database import ProcessedTicket, get_sync_session
 from app.odoo_client import OdooClient
 
 logger = logging.getLogger(__name__)
@@ -92,7 +92,7 @@ class TicketPoller:
             ticket_id = t_data["id"]
 
             # Skip if already processed (idempotency)
-            with get_session() as session:
+            with get_sync_session() as session:
                 from sqlalchemy import select
                 existing = session.execute(
                     select(ProcessedTicket).where(ProcessedTicket.ticket_id == ticket_id)

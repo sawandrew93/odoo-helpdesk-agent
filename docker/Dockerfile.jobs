@@ -18,6 +18,10 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Copy application code
 COPY app/ ./app/
 COPY jobs/ ./jobs/
+COPY scripts/ ./scripts/
+
+# Add scripts to Python path for kb_llm imports
+ENV PYTHONPATH=/app:/app/scripts
 
 # Create non-root user
 RUN useradd --create-home --shell /bin/bash appuser && \

@@ -17,6 +17,9 @@ COPY app/ ./app/
 COPY scripts/ ./scripts/
 COPY run_app.py ./
 
+# Add scripts to Python path for kb_llm imports
+ENV PYTHONPATH=/app:/app/scripts
+
 # Expose port
 EXPOSE 8000
 

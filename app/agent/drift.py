@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import List, Optional
 
 from app.config import settings
-from app.database import KBSuggestion, ProcessedTicket, get_session
+from app.database import KBSuggestion, ProcessedTicket, get_sync_session
 from app.odoo_client import OdooClient, OdooTicket
 
 logger = logging.getLogger(__name__)
@@ -197,7 +197,7 @@ def run_drift_check() -> int:
 
         for t_data in tickets_data:
             # Check if already processed for drift
-            with get_session() as session:
+            with get_sync_session() as session:
                 from sqlalchemy import select
                 existing = session.execute(
                     select(ProcessedTicket).where(ProcessedTicket.ticket_id == t_data["id"])
@@ -212,7 +212,7 @@ def run_drift_check() -> int:
 
             if drift and drift.significant:
                 # Save suggestion
-                with get_session() as session:
+                with get_sync_session() as session:
                     suggestion = KBSuggestion(
                         ticket_id=ticket.id,
                         ticket_title=ticket.name,
